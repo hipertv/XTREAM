@@ -45,7 +45,14 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
     try {
       if (pb.authStore.isValid) {
         // Revalida contra o banco: se o registro sumiu ou o token expirou, desloga.
-        const record = await pb.collection('users').authRefresh()
+        // Race com timeout: se a rede/host não responder, o carregamento NUNCA
+        // fica preso (era a causa da rota "/" presa no PrivateRoute, em branco).
+        const record = await Promise.race([
+          pb.collection('users').authRefresh(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('auth-refresh-timeout')), 8000),
+          ),
+        ])
         setUser(record.record as unknown as SessionUser)
       } else {
         setUser(null)
@@ -71,7 +78,9 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       setPermissions(resolvePermissions(role as Role, null))
     }
     try {
-      const t = await pb.collection('tenants').getOne(tenantId)
+      // tenant_id do usuário é o SLUG (ex.: 'gestorxui'), não o id do registro —
+      // getOne(slug) dava 404 e a personalização nunca carregava.
+      const t = await pb.collection('tenants').getFirstListItem('tenant_id="' + tenantId + '"')
       setTenant(t as unknown as Tenant)
     } catch (_) {
       setTenant(null)
