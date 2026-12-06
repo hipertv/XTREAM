@@ -4,17 +4,24 @@ import pb from '@/lib/pocketbase/client'
 import type { RecordModel } from 'pocketbase'
 import type {
   AdminSummary,
+  AdminTenantView,
   AuditEntry,
   Client,
   CreditPackage,
+  Invoice,
   NewClient,
   NewCreditPackage,
+  NewInvoice,
   NewPlan,
   NewServer,
   NewTenant,
+  NewTenantWithAdmin,
   NewUser,
   Plan,
   Renewal,
+  Role,
+  RoleModuleMap,
+  RolePermissions,
   Server,
   Tenant,
   User,
@@ -169,4 +176,86 @@ export async function createNotice(data: {
   kind?: string
 }): Promise<RecordModel> {
   return await pb.collection('notices').create(data)
+}
+
+// ─── Financeiro (coleção invoices, migração 0003) ────────────────────────────
+
+export async function listInvoices(): Promise<Invoice[]> {
+  return await pb
+    .collection('invoices')
+    .getFullList({ sort: '-created', expand: 'client_id,created_by' })
+}
+
+export async function createInvoice(data: NewInvoice): Promise<Invoice> {
+  return (await pb.send('/backend/v1/finance/invoices', {
+    method: 'POST',
+    body: data,
+  })) as Invoice
+}
+
+/** Baixa de pagamento: status real via hook (audita a ação). */
+export async function payInvoice(id: string): Promise<Invoice> {
+  return (await pb.send('/backend/v1/finance/invoices/' + id + '/pay', {
+    method: 'POST',
+  })) as Invoice
+}
+
+export async function cancelInvoice(id: string): Promise<Invoice> {
+  return (await pb.send('/backend/v1/finance/invoices/' + id + '/cancel', {
+    method: 'POST',
+  })) as Invoice
+}
+
+// ─── Permissões granulares (coleção role_permissions) ────────────────────────
+
+export async function listRolePermissions(): Promise<RolePermissions[]> {
+  return (await pb.send('/backend/v1/roles/permissions', { method: 'GET' })) as RolePermissions[]
+}
+
+export async function saveRolePermissions(
+  role: Role,
+  permissions: RoleModuleMap,
+): Promise<RolePermissions> {
+  return (await pb.send('/backend/v1/roles/permissions', {
+    method: 'PUT',
+    body: { role, permissions },
+  })) as RolePermissions
+}
+
+// ─── Superadmin: visão multiempresa + cadastro automático de empresa ─────────
+
+export async function listAllTenants(): Promise<AdminTenantView[]> {
+  const res = (await pb.send('/backend/v1/superadmin/tenants', { method: 'GET' })) as {
+    data?: AdminTenantView[]
+  }
+  if (res && typeof res === 'object' && 'data' in res && Array.isArray(res.data)) return res.data
+  return (res as unknown as AdminTenantView[]) ?? []
+}
+
+export async function createTenantWithAdmin(
+  data: NewTenantWithAdmin,
+): Promise<{ tenant: Tenant; admin: User }> {
+  return (await pb.send('/backend/v1/superadmin/tenants', {
+    method: 'POST',
+    body: data,
+  })) as unknown as { tenant: Tenant; admin: User }
+}
+
+export async function toggleTenantActive(id: string, active: boolean): Promise<Tenant> {
+  return (await pb.send('/backend/v1/superadmin/tenants/' + id + '/active', {
+    method: 'PUT',
+    body: { active },
+  })) as unknown as Tenant
+}
+
+// ─── Personalização do tenant (aplicada no layout) ───────────────────────────
+
+export async function updateTenantBranding(
+  id: string,
+  data: { name?: string; primary_color?: string; logo_url?: string },
+): Promise<Tenant> {
+  return (await pb.send('/backend/v1/tenant/branding', {
+    method: 'PUT',
+    body: data,
+  })) as unknown as Tenant
 }

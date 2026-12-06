@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T00:59:17.952Z",
+  "generatedAt": "2026-12-06T01:41:46.256Z",
   "collections": [
     {
       "name": "users",
@@ -8,7 +8,7 @@
         "list": "@request.auth.id != \"\" && (id = @request.auth.id || (tenant_id != \"\" && tenant_id = @request.auth.tenant_id))",
         "view": "@request.auth.id != \"\" && (id = @request.auth.id || (tenant_id != \"\" && tenant_id = @request.auth.tenant_id))",
         "create": "",
-        "update": "@request.auth.id != \"\" && id = @request.auth.id",
+        "update": "@request.auth.id != \"\" && (id = @request.auth.id || ((@request.auth.role = \"admin\" || @request.auth.role = \"superadmin\") && tenant_id = @request.auth.tenant_id))",
         "delete": "@request.auth.id != \"\" && @request.auth.role = \"superadmin\""
       },
       "fields": [
@@ -134,6 +134,30 @@
           "required": false,
           "system": false,
           "autodateTriggers": ["onCreate", "onUpdate"]
+        },
+        {
+          "name": "document",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "phone",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "address",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "billing_email",
+          "type": "text",
+          "required": false,
+          "system": false
         }
       ],
       "indexes": [
@@ -793,6 +817,151 @@
         }
       ],
       "indexes": ["CREATE INDEX `idx_notices_tenant` ON `notices` (`tenant_id`)"]
+    },
+    {
+      "name": "role_permissions",
+      "type": "base",
+      "apiRules": {
+        "list": "@request.auth.id != \"\" && (@request.auth.role = \"superadmin\" || tenant_id = @request.auth.tenant_id)",
+        "view": "@request.auth.id != \"\" && (@request.auth.role = \"superadmin\" || tenant_id = @request.auth.tenant_id)",
+        "create": null,
+        "update": null,
+        "delete": null
+      },
+      "fields": [
+        {
+          "name": "tenant_id",
+          "type": "text",
+          "required": true,
+          "system": false
+        },
+        {
+          "name": "role",
+          "type": "select",
+          "required": true,
+          "system": false,
+          "selectValues": ["admin", "reseller", "support", "superadmin"]
+        },
+        {
+          "name": "permissions",
+          "type": "json",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate"]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate", "onUpdate"]
+        }
+      ],
+      "indexes": [
+        "CREATE UNIQUE INDEX `idx_role_permissions_tenant_role` ON `role_permissions` (`tenant_id`, `role`)"
+      ]
+    },
+    {
+      "name": "invoices",
+      "type": "base",
+      "apiRules": {
+        "list": "@request.auth.id != \"\" && (@request.auth.role = \"superadmin\" || tenant_id = @request.auth.tenant_id)",
+        "view": "@request.auth.id != \"\" && (@request.auth.role = \"superadmin\" || tenant_id = @request.auth.tenant_id)",
+        "create": "@request.auth.id != \"\" && tenant_id = @request.auth.tenant_id && (@request.auth.role = \"admin\" || @request.auth.role = \"superadmin\")",
+        "update": "@request.auth.id != \"\" && tenant_id = @request.auth.tenant_id && (@request.auth.role = \"admin\" || @request.auth.role = \"superadmin\")",
+        "delete": "@request.auth.id != \"\" && tenant_id = @request.auth.tenant_id && (@request.auth.role = \"admin\" || @request.auth.role = \"superadmin\")"
+      },
+      "fields": [
+        {
+          "name": "tenant_id",
+          "type": "text",
+          "required": true,
+          "system": false
+        },
+        {
+          "name": "description",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "amount",
+          "type": "number",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "status",
+          "type": "select",
+          "required": false,
+          "system": false,
+          "selectValues": ["pending", "paid", "overdue", "canceled"]
+        },
+        {
+          "name": "due_date",
+          "type": "date",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "paid_at",
+          "type": "date",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "notes",
+          "type": "text",
+          "required": false,
+          "system": false
+        },
+        {
+          "name": "created",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate"]
+        },
+        {
+          "name": "updated",
+          "type": "autodate",
+          "required": false,
+          "system": false,
+          "autodateTriggers": ["onCreate", "onUpdate"]
+        },
+        {
+          "name": "client_id",
+          "type": "relation",
+          "required": false,
+          "system": false,
+          "collectionRef": "clients"
+        },
+        {
+          "name": "renewal_id",
+          "type": "relation",
+          "required": false,
+          "system": false,
+          "collectionRef": "renewals"
+        },
+        {
+          "name": "created_by",
+          "type": "relation",
+          "required": false,
+          "system": false,
+          "collectionRef": "users"
+        }
+      ],
+      "indexes": [
+        "CREATE INDEX `idx_invoices_tenant` ON `invoices` (`tenant_id`)",
+        "CREATE INDEX `idx_invoices_status` ON `invoices` (`status`)",
+        "CREATE INDEX `idx_invoices_due` ON `invoices` (`due_date`)"
+      ]
     }
   ]
 }

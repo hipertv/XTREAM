@@ -1,37 +1,60 @@
 // Layout autenticado: navegação lateral (preto/grafite/dourado) + botão sair.
+// Navegação filtrada pelas permissões do papel (role_permissions); a marca
+// (nome, logo, cor) vem do tenant — personalização real, sem DNS externo.
 import { NavLink, Outlet, useNavigate } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { useSession } from '@/lib/gestor/session'
 import { formatCurrency } from '@/lib/gestor/format'
+import { MODULE_LABELS } from '@/lib/gestor/permissions'
+import { ROLE_MODULES } from '@/lib/gestor/types'
 import {
   LayoutDashboard,
   Users,
   UserCog,
   Server,
   Ticket,
+  Wallet,
   Plug,
   ScrollText,
+  Settings,
+  Building2,
   LogOut,
 } from 'lucide-react'
 
-const nav = [
-  { to: '/', label: 'Dashboard', icon: LayoutDashboard, end: true },
-  { to: '/clientes', label: 'Clientes', icon: Users },
-  { to: '/revendedores', label: 'Revendedores', icon: UserCog },
-  { to: '/servidores', label: 'Servidores XUI', icon: Server },
-  { to: '/planos', label: 'Planos e pacotes', icon: Ticket },
-  { to: '/integracoes', label: 'Integrações', icon: Plug },
-  { to: '/auditoria', label: 'Auditoria', icon: ScrollText },
-]
+const MODULE_ICONS: Record<string, React.ComponentType<{ className?: string }>> = {
+  dashboard: LayoutDashboard,
+  clients: Users,
+  resellers: UserCog,
+  servers: Server,
+  plans: Ticket,
+  finance: Wallet,
+  integrations: Plug,
+  audit: ScrollText,
+  settings: Settings,
+}
 
 const Layout = () => {
-  const { user, logout } = useSession()
+  const { user, tenant, permissions, logout } = useSession()
   const navigate = useNavigate()
 
   const onLogout = async () => {
     await logout()
     navigate('/login')
+  }
+
+  const navItems = ROLE_MODULES.filter((m) => permissions[m]).map((m) => ({
+    to: m === 'dashboard' ? '/' : '/' + m,
+    label: MODULE_LABELS[m] ?? m,
+    icon: MODULE_ICONS[m] ?? LayoutDashboard,
+    end: m === 'dashboard',
+  }))
+
+  // Painel superadmin (visão multiempresa) — só para superadmin.
+  const showSuperadmin =
+    user?.role === 'superadmin' && !navItems.some((i) => i.to === '/superadmin')
+  if (showSuperadmin) {
+    navItems.push({ to: '/superadmin', label: 'Superadmin', icon: Building2, end: false })
   }
 
   return (
@@ -44,10 +67,20 @@ const Layout = () => {
       </a>
       <aside className="hidden md:flex w-60 flex-col border-r border-border bg-sidebar">
         <div className="p-5">
-          <span className="text-xl font-bold text-gold-gradient">GESTOR XUI</span>
+          {tenant?.logo_url ? (
+            <img
+              src={tenant.logo_url}
+              alt={'Logo de ' + (tenant.name || 'Gestor XUI')}
+              className="h-8 w-auto max-w-[10rem] object-contain"
+            />
+          ) : (
+            <span className="text-xl font-bold text-gold-gradient">
+              {tenant?.name || 'GESTOR XUI'}
+            </span>
+          )}
         </div>
         <nav aria-label="Navegação principal" className="flex-1 px-3 space-y-1">
-          {nav.map((item) => (
+          {navItems.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}
@@ -75,7 +108,9 @@ const Layout = () => {
         <header className="sticky top-0 z-40 border-b border-border bg-background/95 backdrop-blur">
           <div className="flex h-14 items-center justify-between px-4">
             <div className="flex items-center gap-3 md:hidden">
-              <span className="text-lg font-bold text-gold-gradient">GESTOR XUI</span>
+              <span className="text-lg font-bold text-gold-gradient">
+                {tenant?.name || 'GESTOR XUI'}
+              </span>
             </div>
             <div className="hidden md:block">
               {user?.role === 'reseller' && (

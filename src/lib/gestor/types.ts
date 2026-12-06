@@ -159,6 +159,69 @@ export interface Renewal {
   expand?: { client_id?: Client; plan_id?: Plan; performed_by?: UserProfile }
 }
 
+export interface Invoice {
+  id: string
+  tenant_id: string
+  description: string
+  amount: number
+  status: 'pending' | 'paid' | 'overdue' | 'canceled'
+  due_date: string
+  paid_at: string
+  notes: string
+  client_id: string
+  renewal_id: string
+  created_by: string
+  created: string
+  updated: string
+  expand?: { client_id?: Client; created_by?: UserProfile }
+}
+
+export type NewInvoice = {
+  description: string
+  amount: number
+  due_date?: string
+  notes?: string
+  client_id?: string
+}
+
+export interface FinanceTotals {
+  pending: { count: number; amount: number }
+  paid: { count: number; amount: number }
+  overdue: { count: number; amount: number }
+  canceled: { count: number; amount: number }
+}
+
+/** Mapa módulo → liberado, salvo em role_permissions.permissions. */
+export type RoleModuleMap = Record<string, boolean>
+
+export const ROLE_MODULES = [
+  'dashboard',
+  'clients',
+  'resellers',
+  'servers',
+  'plans',
+  'finance',
+  'integrations',
+  'audit',
+  'settings',
+] as const
+
+export type AdminTenantView = {
+  id: string
+  tenant_id: string
+  name: string
+  owner_name: string
+  owner_email: string
+  active: boolean
+  subdomain: string
+  primary_color: string
+  logo_url: string
+  users: number
+  clients: number
+  invoicesPending: number
+  created: string
+}
+
 export interface AuditEntry {
   id: string
   tenant_id: string
@@ -187,3 +250,23 @@ export interface DashboardSummary {
 }
 
 export type AdminSummary = DashboardSummary
+
+/** Permissões granulares de um papel — coleção role_permissions. */
+export interface RolePermissions {
+  id: string
+  tenant_id: string
+  role: Role
+  permissions: RoleModuleMap
+  updated: string
+}
+
+/** Payload do cadastro automático de empresa (superadmin). */
+export interface NewTenantWithAdmin {
+  name: string
+  owner_name: string
+  owner_email: string
+  owner_password?: string
+  subdomain?: string
+  primary_color?: string
+  logo_url?: string
+}

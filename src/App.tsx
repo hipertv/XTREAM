@@ -13,8 +13,11 @@ import Clients from './pages/Clients'
 import Resellers from './pages/Resellers'
 import Servers from './pages/Servers'
 import Plans from './pages/Plans'
+import Finance from './pages/Finance'
 import Integrations from './pages/Integrations'
 import Audit from './pages/Audit'
+import Settings from './pages/Settings'
+import SuperAdmin from './pages/SuperAdmin'
 
 // ONLY IMPORT AND RENDER WORKING PAGES, NEVER ADD PLACEHOLDER COMPONENTS OR PAGES IN THIS FILE
 // AVOID REMOVING ANY CONTEXT PROVIDERS FROM THIS FILE (e.g. TooltipProvider, Toaster, Sonner)
@@ -102,6 +105,14 @@ const App = () => (
               }
             />
             <Route
+              path="/financeiro"
+              element={
+                <PrivateRoute>
+                  <Finance />
+                </PrivateRoute>
+              }
+            />
+            <Route
               path="/integracoes"
               element={
                 <PrivateRoute>
@@ -114,6 +125,22 @@ const App = () => (
               element={
                 <PrivateRoute>
                   <Audit />
+                </PrivateRoute>
+              }
+            />
+            <Route
+              path="/configuracoes"
+              element={
+                <PrivateRoute>
+                  <Settings />
+                </PrivateRoute>
+              }
+            />
+            <Route
+              path="/superadmin"
+              element={
+                <PrivateRoute>
+                  <SuperAdmin />
                 </PrivateRoute>
               }
             />
