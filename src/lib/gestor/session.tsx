@@ -89,12 +89,23 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   // Quando o usuário (papel/tenant) muda, recarrega permissões e tenant.
+  // Erros de runtime aqui derrubavam a árvore inteira (tela em branco):
+  // qualquer falha inesperada é isolada em estado neutro.
   useEffect(() => {
+    let cancelled = false
     if (user && user.tenant_id) {
-      loadTenantData(user.role, user.tenant_id)
+      loadTenantData(user.role, user.tenant_id).catch(() => {
+        if (!cancelled) {
+          setPermissions({})
+          setTenant(null)
+        }
+      })
     } else {
       setPermissions({})
       setTenant(null)
+    }
+    return () => {
+      cancelled = true
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [user?.id, user?.role])
@@ -140,5 +151,13 @@ export async function register(
   password: string,
   passwordConfirm: string,
 ) {
-  return await pb.collection('users').create({ name, email, password, passwordConfirm })
+  // Cadastro público: role/tenant indefinidos (admin define papel depois).
+  return await pb.collection('users').create({
+    name,
+    email,
+    password,
+    passwordConfirm,
+    role: '',
+    tenant_id: '',
+  })
 }

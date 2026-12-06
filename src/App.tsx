@@ -9,6 +9,7 @@ import Layout from './components/Layout'
 import { SessionProvider, useSession } from '@/lib/gestor/session'
 import Login from './pages/Login'
 import Dashboard from './pages/Dashboard'
+import ErrorBoundary from './components/ErrorBoundary'
 import Clients from './pages/Clients'
 import Resellers from './pages/Resellers'
 import Servers from './pages/Servers'
@@ -50,107 +51,113 @@ function PublicOnlyRoute({ children }: { children: React.ReactNode }) {
 
 const App = () => (
   <BrowserRouter>
-    <SessionProvider>
-      <TooltipProvider>
-        <Toaster />
-        <Sonner />
-        <Routes>
-          <Route
-            path="/login"
-            element={
-              <PublicOnlyRoute>
-                <Login />
-              </PublicOnlyRoute>
-            }
-          />
-          <Route element={<Layout />}>
-            <Route
-              path="/"
-              element={
-                <PrivateRoute>
-                  <Dashboard />
-                </PrivateRoute>
-              }
-            />
-            <Route
-              path="/clientes"
-              element={
-                <PrivateRoute>
-                  <Clients />
-                </PrivateRoute>
-              }
-            />
-            <Route
-              path="/revendedores"
-              element={
-                <PrivateRoute>
-                  <Resellers />
-                </PrivateRoute>
-              }
-            />
-            <Route
-              path="/servidores"
-              element={
-                <PrivateRoute>
-                  <Servers />
-                </PrivateRoute>
-              }
-            />
-            <Route
-              path="/planos"
-              element={
-                <PrivateRoute>
-                  <Plans />
-                </PrivateRoute>
-              }
-            />
-            <Route
-              path="/financeiro"
-              element={
-                <PrivateRoute>
-                  <Finance />
-                </PrivateRoute>
-              }
-            />
-            <Route
-              path="/integracoes"
-              element={
-                <PrivateRoute>
-                  <Integrations />
-                </PrivateRoute>
-              }
-            />
-            <Route
-              path="/auditoria"
-              element={
-                <PrivateRoute>
-                  <Audit />
-                </PrivateRoute>
-              }
-            />
-            <Route
-              path="/configuracoes"
-              element={
-                <PrivateRoute>
-                  <Settings />
-                </PrivateRoute>
-              }
-            />
-            <Route
-              path="/superadmin"
-              element={
-                <PrivateRoute>
-                  <SuperAdmin />
-                </PrivateRoute>
-              }
-            />
-            <Route path="/painel" element={<Index />} />
-            {/* ADD ALL CUSTOM ROUTES MUST BE ADDED HERE */}
-          </Route>
-          <Route path="*" element={<NotFound />} />
-        </Routes>
-      </TooltipProvider>
-    </SessionProvider>
+    {/* Externo: captura crash até do SessionProvider/Login. Interno: captura
+        crash do painel (Layout/Dashboard) sem derrubar a tela de login. */}
+    <ErrorBoundary key="app-root">
+      <SessionProvider>
+        <TooltipProvider>
+          <Toaster />
+          <Sonner />
+          <ErrorBoundary key="app-routes">
+            <Routes>
+              <Route
+                path="/login"
+                element={
+                  <PublicOnlyRoute>
+                    <Login />
+                  </PublicOnlyRoute>
+                }
+              />
+              <Route element={<Layout />}>
+                <Route
+                  path="/"
+                  element={
+                    <PrivateRoute>
+                      <Dashboard />
+                    </PrivateRoute>
+                  }
+                />
+                <Route
+                  path="/clientes"
+                  element={
+                    <PrivateRoute>
+                      <Clients />
+                    </PrivateRoute>
+                  }
+                />
+                <Route
+                  path="/revendedores"
+                  element={
+                    <PrivateRoute>
+                      <Resellers />
+                    </PrivateRoute>
+                  }
+                />
+                <Route
+                  path="/servidores"
+                  element={
+                    <PrivateRoute>
+                      <Servers />
+                    </PrivateRoute>
+                  }
+                />
+                <Route
+                  path="/planos"
+                  element={
+                    <PrivateRoute>
+                      <Plans />
+                    </PrivateRoute>
+                  }
+                />
+                <Route
+                  path="/financeiro"
+                  element={
+                    <PrivateRoute>
+                      <Finance />
+                    </PrivateRoute>
+                  }
+                />
+                <Route
+                  path="/integracoes"
+                  element={
+                    <PrivateRoute>
+                      <Integrations />
+                    </PrivateRoute>
+                  }
+                />
+                <Route
+                  path="/auditoria"
+                  element={
+                    <PrivateRoute>
+                      <Audit />
+                    </PrivateRoute>
+                  }
+                />
+                <Route
+                  path="/configuracoes"
+                  element={
+                    <PrivateRoute>
+                      <Settings />
+                    </PrivateRoute>
+                  }
+                />
+                <Route
+                  path="/superadmin"
+                  element={
+                    <PrivateRoute>
+                      <SuperAdmin />
+                    </PrivateRoute>
+                  }
+                />
+                <Route path="/painel" element={<Index />} />
+                {/* ADD ALL CUSTOM ROUTES MUST BE ADDED HERE */}
+              </Route>
+              <Route path="*" element={<NotFound />} />
+            </Routes>
+          </ErrorBoundary>
+        </TooltipProvider>
+      </SessionProvider>
+    </ErrorBoundary>
   </BrowserRouter>
 )
 
