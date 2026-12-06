@@ -42,21 +42,25 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [tenant, setTenant] = useState<Tenant | null>(null)
 
   const refresh = async () => {
+    // Token ausente/inválido vai IMEDIATAMENTE para o login (sem esperar rede):
+    // era a causa da rota "/" presa em "Carregando painel…" (PrivateRoute).
+    if (!pb.authStore.isValid || !pb.authStore.token) {
+      pb.authStore.clear()
+      setUser(null)
+      setLoading(false)
+      return
+    }
     try {
-      if (pb.authStore.isValid) {
-        // Revalida contra o banco: se o registro sumiu ou o token expirou, desloga.
-        // Race com timeout: se a rede/host não responder, o carregamento NUNCA
-        // fica preso (era a causa da rota "/" presa no PrivateRoute, em branco).
-        const record = await Promise.race([
-          pb.collection('users').authRefresh(),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error('auth-refresh-timeout')), 8000),
-          ),
-        ])
-        setUser(record.record as unknown as SessionUser)
-      } else {
-        setUser(null)
-      }
+      // Token sintaticamente válido: revalida contra o banco. Um token real
+      // mas revogado/expirado responde rápido (401) — desloga na hora.
+      // Rede que não responde NUNCA prende a tela: timeout de segurança.
+      const record = await Promise.race([
+        pb.collection('users').authRefresh(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('auth-refresh-timeout')), 8000),
+        ),
+      ])
+      setUser(record.record as unknown as SessionUser)
     } catch (_) {
       pb.authStore.clear()
       setUser(null)

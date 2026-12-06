@@ -126,6 +126,40 @@ routerAdd(
   $apis.requireAuth(),
 )
 
+// ---------- servidores XUI: cifragem de credenciais em create/update ----------
+// Toda credencial que chega do frontend (texto plano) é cifrada ANTES de
+// persistir. Valor já com prefixo enc:v1: é mantido (idempotente). Sem a
+// secret XUI_CRED_KEY disponível, a credencial NÃO é gravada em claro — o
+// endpoint continua respondendo "aguardando credencial".
+const xuiCredLib = require(__hooks + '/xui_credentials.js')
+
+const XUI_CRED_FIELDS = ['api_key', 'master_password']
+
+const encryptServerCredentials = (record) => {
+  let changed = false
+  XUI_CRED_FIELDS.forEach((field) => {
+    const raw = record.getString(field)
+    if (!raw) return
+    if (raw.indexOf(xuiCredLib.CRED_PREFIX) === 0) return
+    const encrypted = xuiCredLib.encryptCredential(raw)
+    if (encrypted) {
+      record.set(field, encrypted)
+      changed = true
+    }
+  })
+  return changed
+}
+
+onRecordCreateRequest('xui_servers', (e) => {
+  encryptServerCredentials(e.record)
+  e.next()
+})
+
+onRecordUpdateRequest('xui_servers', (e) => {
+  encryptServerCredentials(e.record)
+  e.next()
+})
+
 // ---------- servidores XUI: teste de conexão real ----------
 
 routerAdd(

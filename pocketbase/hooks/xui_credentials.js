@@ -1,90 +1,63 @@
-// Biblioteca de criptografia de credenciais de servidores XUI (api_key,
-// master_password) — Frente 2 da rodada 0.0.21.
+// pocketbase/hooks/xui_credentials.js — Frente 2 (0.0.21): criptografia de
+// credenciais de servidores XUI (api_key, master_password).
 //
 // Exigência do dono: "Não armazene API Key, Access Code ou senhas em texto
-// plano". Os valores são cifrados com AES-256-GCM (Web Crypto da JSVM do
-// PocketBase) usando a chave do secret XUI_CRED_KEY. O valor gravado no banco
-// tem o prefixo "enc:v1:" e é decodificado SOMENTE na memória, no momento do
-// uso (serverCredential). Nenhuma rota devolve a credencial ao frontend — os
-// campos já são hidden no schema e permanecem inalterados.
+// plano". Valores são cifrados com $security.encrypt — AES-256-GCM nativo do
+// PocketBase (o MESMO mecanismo da migração 0014) — com a secret XUI_CRED_KEY
+// (32 caracteres, lida via $os.getenv). Formato gravado:
+// "enc:v1:<texto-cifrado>".
 //
-// Formato: enc:v1:<iv-base64>:<ciphertext-base64>
-// A chave vem de $os.getenv('XUI_CRED_KEY'); ausente, a migração NÃO falha
-// (idempotente) e recriptografa numa execução futura.
+// A credencial é decifrada SOMENTE na memória, no momento do uso
+// (serverCredential, em xui_sync_lib.js) — nenhum endpoint a devolve ao
+// frontend; os campos são ocultados na resposta dos endpoints de listagem.
+//
+// Idempotente: texto sem o prefixo enc:v1: é cifra; valor já cifrado é
+// devolvido como está; sem XUI_CRED_KEY, encrypt devolve '' (o chamador
+// não grava em claro) e decrypt devolve '' (mensagem "aguardando credencial").
 
 var CRED_PREFIX = 'enc:v1:'
 
-function credKeyBytes() {
+/** Chave AES de 32 chars a partir da secret XUI_CRED_KEY; null se ausente. */
+function credKey() {
   var raw = String($os.getenv('XUI_CRED_KEY') || '').trim()
   if (!raw) return null
-  // Normaliza a chave para 32 bytes (AES-256) a partir de qualquer entrada.
-  var bytes = []
-  for (var i = 0; i < raw.length; i++) {
-    bytes.push(raw.charCodeAt(i) & 0xff)
+  if (raw.length < 32) {
+    console.warn('xui_credentials: XUI_CRED_KEY deve ter 32 caracteres')
+    return null
   }
-  while (bytes.length < 32) bytes.push(0)
-  if (bytes.length > 32) bytes = bytes.slice(0, 32)
-  return bytes
+  return raw.slice(0, 32)
 }
 
-function toBase64(bytes) {
-  var bin = ''
-  for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i])
-  return btoa(bin)
-}
-
-function fromBase64(b64) {
-  var bin = atob(b64)
-  var out = []
-  for (var i = 0; i < bin.length; i++) out.push(bin.charCodeAt(i))
-  return out
-}
-
-/** Cifra texto plano → "enc:v1:<iv>:<ct>" (AES-256-GCM, iv aleatório por valor). */
+/** Cifra texto plano → "enc:v1:<cifrado>" (AES-256-GCM, mesmo formato da 0014). */
 function encryptCredential(plain) {
   var value = String(plain === undefined || plain === null ? '' : plain)
-  if (!value || value.indexOf(CRED_PREFIX) === 0) return value // já cifrado/nada a fazer
-  var keyBytes = credKeyBytes()
-  if (!keyBytes) {
-    // Sem secret: não grava em claro — devolve vazio e o hook reporta
-    // "aguardando credencial" (a migração re-processa quando o secret existir).
+  if (!value || value.indexOf(CRED_PREFIX) === 0) return value
+  var key = credKey()
+  if (!key) {
+    // Sem secret: não grava em claro — o hook responde "aguardando credencial".
     console.warn('xui_credentials: XUI_CRED_KEY ausente — credencial não armazenada')
     return ''
   }
-  var iv = $security.randomString(12)
-  var ivBytes = []
-  for (var i = 0; i < iv.length; i++) ivBytes.push(iv.charCodeAt(i) & 0xff)
-  var crypto = $security.crypto()
-  var ct = crypto.aes.encrypt({
-    key: toBase64(keyBytes),
-    data: toBase64(
-      ivBytes.concat(
-        [].map.call(value, function (c) {
-          return c.charCodeAt(0) & 0xff
-        }),
-      ),
-    ),
-  })
-  return CRED_PREFIX + toBase64(ivBytes) + ':' + ct
+  try {
+    return CRED_PREFIX + $security.encrypt(value, key)
+  } catch (err) {
+    console.error('xui_credentials: falha ao cifrar credencial — ' + err)
+    return ''
+  }
 }
 
 /** Decifra "enc:v1:..." → texto plano SOMENTE na memória. Idempotente: texto
- * que não tem o prefixo é devolvido como está (dado legado ainda não cifrado). */
+ *  sem o prefixo é devolvido como está (dado legado ainda não cifrado). */
 function decryptCredential(stored) {
   var value = String(stored === undefined || stored === null ? '' : stored)
   if (!value || value.indexOf(CRED_PREFIX) !== 0) return value
-  var keyBytes = credKeyBytes()
-  if (!keyBytes) return ''
+  var key = credKey()
+  if (!key) {
+    console.warn('xui_credentials: XUI_CRED_KEY ausente — não é possível decifrar')
+    return ''
+  }
   try {
-    var parts = value.slice(CRED_PREFIX.length).split(':')
-    var ivBytes = fromBase64(parts[0])
-    var ctB64 = parts[1]
-    var crypto = $security.crypto()
-    var ptB64 = crypto.aes.decrypt({ key: toBase64(keyBytes), data: ctB64 })
-    var ptBytes = fromBase64(ptB64)
-    var out = ''
-    for (var i = 0; i < ptBytes.length; i++) out += String.fromCharCode(ptBytes[i])
-    return out
+    return String($security.decrypt(value.slice(CRED_PREFIX.length), key))
   } catch (err) {
     console.error('xui_credentials: falha ao decifrar credencial — ' + err)
     return ''
