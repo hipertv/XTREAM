@@ -32,11 +32,10 @@ import { useToast } from '@/hooks/use-toast'
 import { getErrorMessage } from '@/lib/pocketbase/errors'
 import { createUser, listUsers, updateUser } from '@/lib/gestor/api'
 import { useSession } from '@/lib/gestor/session'
-import { formatDateTime } from '@/lib/gestor/format'
-import type { NewUser, User } from '@/lib/gestor/types'
+import type { NewUser, Role, User } from '@/lib/gestor/types'
 import { Pencil, Plus, Search, Trash2, Wallet } from 'lucide-react'
 
-const emptyForm = {
+const emptyForm: { name: string; email: string; password: string; role: Role; credits: number } = {
   name: '',
   email: '',
   password: '',
@@ -90,7 +89,10 @@ const Resellers = () => {
 
   const openCreate = () => {
     setEditing(null)
-    setForm({ ...emptyForm, role: roleFilter === 'all' ? 'reseller' : roleFilter })
+    setForm({
+      ...emptyForm,
+      role: (roleFilter === 'all' ? 'reseller' : roleFilter) as Role,
+    })
     setDialogOpen(true)
   }
 
@@ -239,7 +241,7 @@ const Resellers = () => {
                       {u.credits ?? 0}
                     </span>
                   </TableCell>
-                  <TableCell>{formatDateTime(u.created)}</TableCell>
+                  <TableCell>{u.email}</TableCell>
                   <TableCell className="text-right">
                     <div className="flex justify-end gap-1">
                       <Button
@@ -313,7 +315,10 @@ const Resellers = () => {
             </div>
             <div className="space-y-2">
               <Label htmlFor="u-role">Papel</Label>
-              <Select value={form.role} onValueChange={(v) => setForm({ ...form, role: v })}>
+              <Select
+                value={form.role}
+                onValueChange={(v) => setForm({ ...form, role: v as Role })}
+              >
                 <SelectTrigger id="u-role">
                   <SelectValue />
                 </SelectTrigger>

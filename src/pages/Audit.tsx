@@ -75,7 +75,7 @@ const Audit = () => {
                   <TableCell className="font-medium">{a.action}</TableCell>
                   <TableCell>{a.entity}</TableCell>
                   <TableCell className="max-w-96 truncate text-muted-foreground">
-                    {a.details}
+                    {a.details ? JSON.stringify(a.details) : '—'}
                   </TableCell>
                 </TableRow>
               ))}

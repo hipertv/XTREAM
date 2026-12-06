@@ -102,15 +102,15 @@ const Plans = () => {
         name: planForm.name,
         price: Number(planForm.price) || 0,
         duration_days: Number(planForm.duration_days) || 30,
-        max_connections: Number(planForm.max_connections) || 1,
+        connections: String(Math.max(1, Math.min(5, Number(planForm.max_connections) || 1))),
         server_id: planForm.server_id || null,
         display_order: Number(planForm.display_order) || 0,
-        is_active: true,
+        active: true,
       }
       if (editingPlan) {
         await updatePlan(editingPlan.id, payload)
       } else {
-        await createPlan({ ...payload, tenant_id: user?.tenant_id || '', owner_id: user?.id || '' })
+        await createPlan({ ...payload, tenant_id: user?.tenant_id || '' })
       }
       toast({ title: editingPlan ? 'Plano atualizado' : 'Plano criado' })
       setPlanDialog(false)
@@ -138,15 +138,13 @@ const Plans = () => {
           display_order: Number(pkgForm.display_order) || 0,
         })
       } else {
-        const pb = (await import('@/lib/pocketbase/client')).default
         await createPackage({
           name: pkgForm.name,
           credits: Number(pkgForm.credits) || 0,
           price: Number(pkgForm.price) || 0,
           display_order: Number(pkgForm.display_order) || 0,
-          is_active: true,
+          active: true,
           tenant_id: user?.tenant_id || '',
-          owner_id: user?.id || '',
         })
       }
       toast({ title: editingPkg ? 'Pacote atualizado' : 'Pacote criado' })
@@ -209,7 +207,7 @@ const Plans = () => {
             name: p.name,
             price: p.price,
             duration_days: p.duration_days,
-            max_connections: p.max_connections,
+            max_connections: Number(p.connections) || 1,
             server_id: p.server_id || '',
             display_order: p.display_order || 0,
           }
@@ -272,7 +270,7 @@ const Plans = () => {
                     <TableCell className="font-medium">{p.name}</TableCell>
                     <TableCell>{formatCurrency(p.price)}</TableCell>
                     <TableCell>{p.duration_days} dias</TableCell>
-                    <TableCell>{p.max_connections}</TableCell>
+                    <TableCell>{p.connections}</TableCell>
                     <TableCell>{p.expand?.server_id?.name || 'todos'}</TableCell>
                     <TableCell className="text-right">
                       <div className="flex justify-end gap-1">

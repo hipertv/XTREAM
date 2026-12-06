@@ -57,9 +57,8 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   const logout = async () => {
     try {
-      await pb.collection('users').authLogout()
-    } finally {
       pb.authStore.clear()
+    } finally {
       setUser(null)
     }
   }

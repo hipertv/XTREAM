@@ -37,10 +37,9 @@ import { Pencil, Plus, PlugZap, RefreshCw, Trash2 } from 'lucide-react'
 
 const emptyForm = {
   name: '',
-  base_url: '',
-  username: '',
-  password: '',
-  status: 'unknown',
+  api_url: '',
+  master_username: '',
+  master_password: '',
   display_order: 0,
 }
 
@@ -85,10 +84,9 @@ const Servers = () => {
     setEditing(s)
     setForm({
       name: s.name,
-      base_url: s.base_url,
-      username: s.username,
-      password: '',
-      status: s.status,
+      api_url: s.api_url,
+      master_username: s.master_username,
+      master_password: '',
       display_order: s.display_order || 0,
     })
     setDialogOpen(true)
@@ -101,23 +99,20 @@ const Servers = () => {
       if (editing) {
         const payload: Partial<NewServer> = {
           name: form.name,
-          base_url: form.base_url,
-          username: form.username,
-          status: form.status,
+          api_url: form.api_url,
+          master_username: form.master_username,
           display_order: Number(form.display_order) || 0,
         }
-        if (form.password) payload.password = form.password
+        if (form.master_password) payload.master_password = form.master_password
         await updateServer(editing.id, payload)
       } else {
         await createServer({
           name: form.name,
-          base_url: form.base_url,
-          username: form.username,
-          password: form.password,
-          status: form.status,
+          api_url: form.api_url,
+          master_username: form.master_username,
+          master_password: form.master_password,
           display_order: Number(form.display_order) || 0,
           tenant_id: user?.tenant_id || '',
-          owner_id: user?.id || '',
         })
       }
       toast({ title: editing ? 'Servidor atualizado' : 'Servidor cadastrado' })
@@ -218,7 +213,7 @@ const Servers = () => {
               {rows.map((s) => (
                 <TableRow key={s.id} className="motion-safe:animate-fade-in">
                   <TableCell className="font-medium">{s.name}</TableCell>
-                  <TableCell className="max-w-64 truncate">{s.base_url}</TableCell>
+                  <TableCell className="max-w-64 truncate">{s.api_url}</TableCell>
                   <TableCell>
                     <Badge
                       variant={
@@ -292,37 +287,37 @@ const Servers = () => {
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="s-url">URL base (ex.: https://servidor.exemplo.com.br)</Label>
+              <Label htmlFor="s-url">URL da API (ex.: https://servidor.exemplo.com.br)</Label>
               <Input
                 id="s-url"
                 type="url"
                 required
                 autoComplete="url"
-                value={form.base_url}
-                onChange={(e) => setForm({ ...form, base_url: e.target.value })}
+                value={form.api_url}
+                onChange={(e) => setForm({ ...form, api_url: e.target.value })}
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="s-user">Usuário do painel</Label>
+              <Label htmlFor="s-user">Usuário master do painel</Label>
               <Input
                 id="s-user"
                 required
                 autoComplete="off"
-                value={form.username}
-                onChange={(e) => setForm({ ...form, username: e.target.value })}
+                value={form.master_username}
+                onChange={(e) => setForm({ ...form, master_username: e.target.value })}
               />
             </div>
             <div className="space-y-2">
               <Label htmlFor="s-pass">
-                {editing ? 'Nova senha (opcional)' : 'Senha do painel'}
+                {editing ? 'Nova senha master (opcional)' : 'Senha master do painel'}
               </Label>
               <Input
                 id="s-pass"
                 type="password"
                 autoComplete="new-password"
                 required={!editing}
-                value={form.password}
-                onChange={(e) => setForm({ ...form, password: e.target.value })}
+                value={form.master_password}
+                onChange={(e) => setForm({ ...form, master_password: e.target.value })}
               />
             </div>
             <div className="space-y-2">

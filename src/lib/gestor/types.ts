@@ -44,6 +44,8 @@ export interface XuiServer {
   commercial_status: 'active' | 'inactive' | 'hidden'
   enabled: boolean
   auto_sync_enabled: boolean
+  api_key_set?: boolean
+  master_password_set?: boolean
   display_order: number
   timezone: string
   group_name: string
@@ -78,7 +80,25 @@ export interface Plan {
   expand?: { server_id?: XuiServer }
 }
 
-export type NewPlan = Partial<Omit<Plan, 'id' | 'expand'>>
+/** Payload de criação/edição de plano: campo connections é select ('1'..'5') e server_id anulável. */
+export type NewPlan = Partial<Omit<Plan, 'id' | 'expand' | 'server_id' | 'connections'>> & {
+  server_id?: string | null
+  connections?: string
+}
+
+/** Payload de criação/edição de usuário (coleção users). */
+export type NewUser = {
+  name?: string
+  email?: string
+  password?: string
+  passwordConfirm?: string
+  role?: Role
+  credits?: number
+  credit_limit?: number
+  whatsapp?: string
+  telegram?: string
+  tenant_id?: string
+}
 
 export interface CreditPackage {
   id: string
@@ -114,7 +134,15 @@ export interface Client {
   expand?: { plan_id?: Plan; server_id?: XuiServer; reseller_id?: UserProfile }
 }
 
-export type NewClient = Partial<Omit<Client, 'id' | 'expand'>> & { password?: string }
+/** Payload de criação/edição de cliente: campos parciais, relações e datas anuláveis. */
+export type NewClient = Partial<
+  Omit<Client, 'id' | 'expand' | 'server_id' | 'plan_id' | 'expires_at'>
+> & {
+  password?: string
+  server_id?: string | null
+  plan_id?: string | null
+  expires_at?: string | null
+}
 
 export interface Renewal {
   id: string
@@ -144,20 +172,18 @@ export interface AuditEntry {
   expand?: { actor_id?: UserProfile }
 }
 
-/** Resumo do dashboard — valores reais calculados pelo hook /backend/v1/dashboard/summary. */
+/** Resumo do dashboard — formato exato devolvido pelo hook /backend/v1/dashboard/summary. */
 export interface DashboardSummary {
   clients: number
-  clients_active: number
-  clients_expired: number
   resellers: number
   servers: number
-  servers_online: number
   plans: number
   packages: number
   renewals: number
+  creditsInTenant: number
   revenue: number
-  expiring_soon: number
-  tenant_name: string
+  expired: number
+  expiringSoon: number
 }
 
 export type AdminSummary = DashboardSummary

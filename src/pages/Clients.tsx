@@ -41,7 +41,7 @@ import {
 } from '@/lib/gestor/api'
 import { useSession } from '@/lib/gestor/session'
 import { daysUntil, formatDate, useCountdown } from '@/lib/gestor/format'
-import type { Client, Plan, Server } from '@/lib/gestor/types'
+import type { Client, NewClient, Plan, Server } from '@/lib/gestor/types'
 import { Pencil, Plus, Search, Timer, Trash2 } from 'lucide-react'
 
 const emptyForm = {
@@ -159,14 +159,15 @@ const Clients = () => {
     e.preventDefault()
     setBusy(true)
     try {
-      const payload: Record<string, unknown> = {
+      const payload: NewClient = {
+        is_trial: form.status === 'trial',
         name: form.name,
         username: form.username,
         whatsapp: form.whatsapp,
         email: form.email,
         price: Number(form.price) || 0,
         max_connections: Number(form.max_connections) || 1,
-        status: form.status,
+        status: form.status as Client['status'],
         server_id: form.server_id || null,
         plan_id: form.plan_id || null,
         expires_at: form.expires_at || null,
@@ -179,7 +180,7 @@ const Clients = () => {
         payload.password = form.password
         payload.tenant_id = user?.tenant_id || ''
         payload.owner_id = user?.id || ''
-        await createClient(payload as never)
+        await createClient(payload)
       }
       toast({ title: editing ? 'Cliente atualizado' : 'Cliente criado' })
       setDialogOpen(false)

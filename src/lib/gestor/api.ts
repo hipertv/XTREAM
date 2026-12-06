@@ -21,7 +21,11 @@ import type {
 } from './types'
 
 export async function getMySummary(): Promise<AdminSummary> {
-  return (await pb.send('/backend/v1/dashboard/summary', {})) as AdminSummary
+  const res = (await pb.send('/backend/v1/dashboard/summary', {})) as {
+    data?: AdminSummary
+  }
+  if (res && typeof res === 'object' && 'data' in res && res.data) return res.data
+  return res as unknown as AdminSummary
 }
 
 export async function listTenants(): Promise<Tenant[]> {
