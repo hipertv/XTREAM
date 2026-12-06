@@ -28,10 +28,45 @@ import type {
 
 export async function getMySummary(): Promise<AdminSummary> {
   const res = (await pb.send('/backend/v1/dashboard/summary', {})) as {
-    data?: AdminSummary
+    data?: AdminSummary & { role?: string }
   }
-  if (res && typeof res === 'object' && 'data' in res && res.data) return res.data
+  if (res && typeof res === 'object' && 'data' in res && res.data) {
+    // O hook devolve também o papel (role é campo hidden em users);
+    // sincroniza o authStore para badges/sidebar mostrarem o papel real.
+    const role = res.data.role
+    if (role) {
+      const rec = pb.authStore.record as unknown as RecordModel & { role?: string }
+      if (rec && rec.id && rec.role !== role) {
+        pb.authStore.save(pb.authStore.token, { ...rec, role } as RecordModel)
+      }
+    }
+    return res.data
+  }
   return res as unknown as AdminSummary
+}
+
+/** Papel/tenant reais do usuário logado (hook /backend/v1/me — role é hidden em users). */
+export async function getMe(): Promise<{
+  id: string
+  name: string
+  email: string
+  role: string
+  tenant_id: string
+  credits: number
+}> {
+  const res = (await pb.send('/backend/v1/me', { method: 'GET' })) as {
+    success?: boolean
+    data?: {
+      id: string
+      name: string
+      email: string
+      role: string
+      tenant_id: string
+      credits: number
+    }
+  }
+  if (res && res.data) return res.data
+  throw new Error('Resposta inesperada do servidor ao carregar o papel do usuário')
 }
 
 export async function listTenants(): Promise<Tenant[]> {

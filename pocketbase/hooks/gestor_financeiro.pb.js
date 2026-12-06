@@ -470,7 +470,7 @@ routerAdd(
       const tid = t.getString('tenant_id')
       const countIn = (collection) => {
         try {
-          return $app.countRecords(collection, "tenant_id='" + tid + "'")
+          return $app.findRecordsByFilter(collection, "tenant_id='" + tid + "'", '', 0, 0).length
         } catch (_) {
           return 0
         }

@@ -60,7 +60,29 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
           setTimeout(() => reject(new Error('auth-refresh-timeout')), 8000),
         ),
       ])
-      setUser(record.record as unknown as SessionUser)
+      const base = record.record as unknown as SessionUser
+      // role/tenant_id são campos HIDDEN na coleção users (0002): nunca chegam
+      // no authRefresh. Fonte segura do papel = hook /backend/v1/me (servidor).
+      let role = ''
+      let tenantId = ''
+      let credits = 0
+      try {
+        const me = (await pb.send('/backend/v1/me', { method: 'GET' })) as {
+          success?: boolean
+          data?: { role?: string; tenant_id?: string; credits?: number }
+        }
+        role = String(me?.data?.role || '')
+        tenantId = String(me?.data?.tenant_id || '')
+        credits = Number(me?.data?.credits || 0)
+      } catch {
+        /* intentionally ignored */
+      }
+      setUser({
+        ...base,
+        role: (role || base.role || '') as SessionUser['role'],
+        tenant_id: tenantId || base.tenant_id || '',
+        credits: credits || Number(base.credits || 0),
+      })
     } catch (_) {
       pb.authStore.clear()
       setUser(null)

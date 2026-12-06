@@ -8,7 +8,9 @@
 
 onRecordCreateRequest('users', (e) => {
   const record = e.record
-  const total = $app.countRecords('users')
+  // JSVM: countRecords NÃO aceita filtro em string (erro dbx.Expression em
+  // produção). Contagem total via findRecordsByFilter, padrão já provado.
+  const total = $app.findRecordsByFilter('users', 'id != ""', '', 0, 0).length
 
   // Primeiro usuário da plataforma: cria empresa e assume papel admin.
   if (total <= 1) {
@@ -64,11 +66,18 @@ routerAdd(
 
     const role = e.auth.getString('role')
     const tenantId = e.auth.getString('tenant_id')
-    const tenantFilter = role === 'superadmin' ? '' : "tenant_id='" + tenantId + "'"
 
-    const count = (collection) => {
+    // JSVM: countRecords NÃO aceita filtro em string (erro "could not convert
+    // ... to dbx.Expression" nos logs). Toda contagem aqui usa findRecordsByFilter,
+    // que aceita o mesmo filtro em string já usado pelos outros hooks do projeto.
+    // Lógica inline no callback: nenhuma função de nível de topo é referenciada.
+    const tenantFilter = role === 'superadmin' ? 'id != ""' : "tenant_id='" + tenantId + "'"
+    const resellerFilter =
+      "role='reseller'" + (role === 'superadmin' ? '' : " && tenant_id='" + tenantId + "'")
+
+    const countByFilter = (collection, filter) => {
       try {
-        return $app.countRecords(collection, tenantFilter)
+        return $app.findRecordsByFilter(collection, filter, '', 0, 0).length
       } catch (_) {
         return 0
       }
@@ -76,14 +85,7 @@ routerAdd(
 
     let creditSum = 0
     try {
-      const resellers = $app.findRecordsByFilter(
-        'users',
-        "role='reseller'" + (role === 'superadmin' ? '' : " && tenant_id='" + tenantId + "'"),
-        '',
-        0,
-        0,
-      )
-      resellers.forEach((r) => {
+      $app.findRecordsByFilter('users', resellerFilter, '', 0, 0).forEach((r) => {
         creditSum += r.getInt('credits')
       })
     } catch (_) {}
@@ -91,9 +93,12 @@ routerAdd(
     let revenue = 0
     let expired = 0
     let expiringSoon = 0
+    let clientsCount = 0
     const nowMs = Date.now()
     try {
-      $app.findRecordsByFilter('clients', tenantFilter, '', 0, 0).forEach((c) => {
+      const rows = $app.findRecordsByFilter('clients', tenantFilter, '', 0, 0)
+      clientsCount = rows.length
+      rows.forEach((c) => {
         revenue += c.getFloat('price')
         const exp = c.getDate('expires_at')
         if (exp && exp.time() > 0) {
@@ -107,19 +112,50 @@ routerAdd(
     return e.json(200, {
       success: true,
       data: {
-        clients: count('clients'),
-        resellers: $app.countRecords(
-          'users',
-          "role='reseller'" + (role === 'superadmin' ? '' : " && tenant_id='" + tenantId + "'"),
-        ),
-        servers: count('xui_servers'),
-        plans: count('plans'),
-        packages: count('credit_packages'),
-        renewals: count('renewals'),
+        // Papel do usuário logado: os campos role/tenant_id são HIDDEN na coleção
+        // users (0002) e nunca chegam ao navegador via authRefresh — o frontend
+        // lê o papel daqui e de /backend/v1/me.
+        role: role,
+        clients: clientsCount,
+        resellers: countByFilter('users', resellerFilter),
+        servers: countByFilter('xui_servers', tenantFilter),
+        plans: countByFilter('plans', tenantFilter),
+        packages: countByFilter('credit_packages', tenantFilter),
+        renewals: countByFilter('renewals', tenantFilter),
         creditsInTenant: creditSum,
         revenue: revenue,
         expired: expired,
         expiringSoon: expiringSoon,
+      },
+    })
+  },
+  $apis.requireAuth(),
+)
+
+// ---------- sessão: papel e tenant do usuário logado ----------
+// Fonte segura do papel: role/tenant_id são campos hidden (0002) — nunca
+// transitam pela coleção users do cliente (a regra de update permite editar o
+// próprio registro; desocultar abriria auto-escalação). Toda lógica inline.
+routerAdd(
+  'GET',
+  '/backend/v1/me',
+  (e) => {
+    if (!e.auth) {
+      return e.json(401, { success: false, message: 'Autenticação obrigatória' })
+    }
+    if (e.auth.collection().name !== 'users') {
+      return e.json(403, { success: false, message: 'Acesso restrito' })
+    }
+    e.response.header().set('Cache-Control', 'no-store')
+    return e.json(200, {
+      success: true,
+      data: {
+        id: e.auth.id,
+        name: e.auth.getString('name'),
+        email: e.auth.getString('email'),
+        role: e.auth.getString('role'),
+        tenant_id: e.auth.getString('tenant_id'),
+        credits: e.auth.getInt('credits'),
       },
     })
   },
