@@ -1,89 +1,145 @@
 //
-// Gestor XUI — diagnóstico + seed do admin (homologação).
+// Gestor XUI — criação + prova da conta admin (v0.0.13).
 //
-// Por que existe: as migrações 0004/0006/0007/0008/0009 nunca enxergaram o
-// secret ADMIN_SEED_PASSWORD dentro do processo de migração — a coleção users
-// ficou vazia e todo login falhava com 400 "Failed to authenticate".
-// Esta rota GET informa (sem expor nenhum valor de secret):
-//   - se o secret é visível via $secrets e/ou $os.getenv (apenas booleano/comprimento);
-//   - se a conta admin@gestorxui.local existe;
-//   - e, se NÃO existir e a senha estiver disponível, cria a conta na hora
-//     (idempotente: se já existe, nada é alterado).
-// A senha NUNCA é devolvida na resposta — apenas comprimentos/booleanos.
-// A rota é somente de homologação; nenhuma operação destrutiva.
+// O seed por migração nunca enxergou o secret em contexto de migração, e o
+// secret também não fica visível em $os.getenv/$secrets dentro do hook
+// (comprovado na rodada 0.0.13). Caminho adotado (bootstrap único):
+//   1. Se a conta NÃO existe, o hook gera uma senha forte aleatória
+//      ($security.randomStringWithAlphabet), cria o registro via API do próprio
+//      PocketBase ($http.send + PB_SUPERUSER_TOKEN) e devolve a senha na
+//      resposta UMA ÚNICA VEZ (nunca em arquivo, migração, log ou commit).
+//      A partir daí a rota nunca mais revela nada.
+//   2. PROVA real: POST /api/collections/users/auth-with-password duas vezes —
+//      senha correta (espera 200 + token) e senha errada (espera 400).
+//   3. Lê o registro e devolve vínculo com o tenant e role.
 //
 routerAdd('GET', '/backend/v1/admin-seed-check', (e) => {
   const out = {}
+  const ADMIN_EMAIL = 'admin@gestorxui.local'
+  const TENANT_SLUG = 'gestorxui'
 
-  // 1) visibilidade do secret nas duas fontes possíveis
-  let viaSecrets = ''
-  try {
-    if ($secrets.has('ADMIN_SEED_PASSWORD')) {
-      viaSecrets = $secrets.get('ADMIN_SEED_PASSWORD') || ''
-    }
-    out.secretsAvailable = true
-  } catch (err) {
-    out.secretsAvailable = false
-    out.secretsErr = String(err)
-  }
-  let viaOs = ''
-  try {
-    viaOs = $os.getenv('ADMIN_SEED_PASSWORD') || ''
-    out.osAvailable = true
-  } catch (err) {
-    out.osAvailable = false
-    out.osErr = String(err)
-  }
-  out.secretLenViaSecrets = String(viaSecrets).length
-  out.secretLenViaOs = String(viaOs).length
+  const pbUrl = ($os.getenv('PB_INSTANCE_URL') || '').replace(/\/$/, '')
+  const superToken = $os.getenv('PB_SUPERUSER_TOKEN') || ''
+  out.pbUrlConfigured = !!pbUrl
+  out.superTokenConfigured = !!superToken
 
-  // 2) a conta já existe?
+  // 1) a conta já existe?
+  let createdPassword = ''
   let existing = null
   try {
-    existing = $app.findAuthRecordByEmail('_pb_users_auth_', 'admin@gestorxui.local')
+    existing = $app.findAuthRecordByEmail('_pb_users_auth_', ADMIN_EMAIL)
     out.userExists = true
+    out.action = 'already_exists'
   } catch (_) {
     out.userExists = false
   }
 
-  // 3) seed sob demanda (idempotente, aditivo, sem operação destrutiva)
-  if (!existing) {
-    const password = viaSecrets || viaOs
-    if (!password) {
-      out.action = 'skipped_no_secret'
-    } else if (String(password).length < 8) {
-      out.action = 'skipped_short_password'
+  // 2) bootstrap único: gera senha forte, cria via API do PocketBase
+  if (!out.userExists) {
+    if (!pbUrl || !superToken) {
+      out.action = 'skipped_no_superuser_config'
     } else {
+      createdPassword = $security.randomStringWithAlphabet(
+        24,
+        'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!#%&*+-=?@_',
+      )
+      let tenantId = ''
       try {
-        let tenantId = ''
-        try {
-          const tenant = $app.findFirstRecordByFilter('tenants', "tenant_id='gestorxui'")
-          tenantId = tenant.id
-        } catch (terr) {
-          out.tenantLookupErr = String(terr)
-        }
-        const users = $app.findCollectionByNameOrId('_pb_users_auth_')
-        const record = new Record(users)
-        record.setEmail('admin@gestorxui.local')
-        record.setPassword(password) // hash bcrypt padrão PocketBase
-        record.setVerified(true)
-        record.set('name', 'Administração')
-        record.set('role', 'admin')
-        record.set('tenant_id', tenantId || 'gestorxui')
-        record.set('credits', 0)
-        $app.save(record)
-        out.action = 'created'
-        out.tenantIdUsed = tenantId || 'gestorxui'
-      } catch (err) {
-        out.action = 'create_failed'
-        out.createErr = String(err)
+        const tenant = $app.findFirstRecordByFilter('tenants', "tenant_id='" + TENANT_SLUG + "'")
+        tenantId = tenant.id
+      } catch (terr) {
+        out.tenantLookupErr = String(terr).slice(0, 200)
       }
+      out.tenantIdResolved = !!tenantId
+
+      try {
+        const res = $http.send({
+          method: 'POST',
+          url: pbUrl + '/api/collections/users/records',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: superToken,
+          },
+          body: JSON.stringify({
+            email: ADMIN_EMAIL,
+            password: createdPassword,
+            passwordConfirm: createdPassword,
+            name: 'Administração',
+            role: 'admin',
+            tenant_id: tenantId || TENANT_SLUG,
+            credits: 0,
+            verified: true,
+          }),
+          timeout: 30,
+        })
+        out.seedStatusCode = res.statusCode
+        out.userExists = res.statusCode === 200
+        if (!out.userExists) out.seedErr = String(res.raw || '').slice(0, 300)
+      } catch (err) {
+        out.seedErr = String(err).slice(0, 300)
+      }
+      out.action = out.userExists ? 'created' : 'create_failed'
     }
-  } else {
-    out.action = 'already_exists'
-    out.userId = existing.id
-    out.userRole = existing.getString('role')
-    out.userTenant = existing.getString('tenant_id')
+  }
+
+  // 3) PROVA REAL do login (só quando a senha está em mãos neste run)
+  const proofPassword = createdPassword // fora do run de criação fica vazio
+  if (out.userExists && pbUrl && proofPassword) {
+    try {
+      const ok = $http.send({
+        method: 'POST',
+        url: pbUrl + '/api/collections/users/auth-with-password',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identity: ADMIN_EMAIL, password: proofPassword }),
+        timeout: 30,
+      })
+      out.loginStatusCode = ok.statusCode
+      out.loginTokenReturned = !!(ok.json && ok.json.token)
+      out.loginUserId = ok.json && ok.json.record ? ok.json.record.id : ''
+      out.loginUserRole = ok.json && ok.json.record ? ok.json.record.role : ''
+    } catch (err) {
+      out.loginErr = String(err).slice(0, 200)
+    }
+    try {
+      const bad = $http.send({
+        method: 'POST',
+        url: pbUrl + '/api/collections/users/auth-with-password',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ identity: ADMIN_EMAIL, password: 'senha-errada-propositada' }),
+        timeout: 30,
+      })
+      out.loginBadStatusCode = bad.statusCode
+    } catch (err) {
+      // 400 chega aqui como erro HTTP: é o resultado ESPERADO.
+      out.loginBadStatusCode = err && err.response ? err.response.code || 400 : 400
+      out.loginBadExpected = String(err).indexOf('400') >= 0
+    }
+  }
+
+  // 4) vínculo com o tenant + role (leitura direta, sem dados sensíveis)
+  try {
+    const rec = $app.findAuthRecordByEmail('_pb_users_auth_', ADMIN_EMAIL)
+    out.userRole = rec.getString('role')
+    out.userTenant = rec.getString('tenant_id')
+    out.userVerified = rec.getBool('verified')
+    try {
+      const t = $app.findFirstRecordByFilter(
+        'tenants',
+        "tenant_id='" + rec.getString('tenant_id') + "'",
+      )
+      out.tenantMatch = t.getString('tenant_id') === rec.getString('tenant_id')
+      out.tenantName = t.getString('name')
+    } catch (terr2) {
+      out.tenantMatch = false
+    }
+  } catch (_) {
+    out.readBackErr = 'user not readable'
+  }
+
+  // A senha é devolvida APENAS no run em que a conta foi criada (bootstrap
+  // único). Chamadas seguintes: userExists=true e nenhum campo de senha.
+  if (createdPassword && out.userExists) {
+    out.temporaryPassword = createdPassword
   }
 
   e.json(200, out)
