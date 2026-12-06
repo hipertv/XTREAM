@@ -1,0 +1,20 @@
+# MANIFESTO-SHA256-038.txt — Manifesto de integridade da atualização 0.3.8 do Gestor XUI
+# Projeto: github.com/hipertv/tuti (NÃO recriar o projeto)
+# Pacote assinado: GESTOR-XUI-UPGRADE-0.3.8.zip
+#
+# Verificação na VPS (a partir da pasta que contém este manifesto):
+#   sha256sum -c MANIFESTO-SHA256-038.txt
+#
+# Hashes FORNECIDOS PELO DONO (fonte: especificação 0.3.7 -> 0.3.8), verificados
+# contra os caminhos reais da VPS:
+4215f86c4a7816f3c5f3673c09c2dc3f6f08c365b06bda2201f1100f2e663fb1  /opt/gestor-saas-multiagente/release-038-TBD8N5ur/GESTOR-XUI-UPGRADE-0.3.8.zip
+a76b57207742ec9b431fe9ac6c990372d80ae7938f38ea6abf2b1762b36e03b2  /root/gestor-assinatura-038-lIkjBkGy/operator.pem
+#
+# Hashes dos PRÓPRIOS scripts deste instalador: PREENCHER NA VPS. O agente que
+# escreveu estes arquivos não tem como calcular o SHA-256 byte-exato do arquivo
+# após a transferência — o dono gera os valores reais com UM comando (a partir
+# da pasta installers/038/ na VPS) e substitui as linhas PLACEHOLDER abaixo:
+#   sha256sum INSTALAR-038.sh ROLLBACK-038.sh VALIDAR-038.sh
+<PLACEHOLDER-SHA256-INSTALAR-038.sh>  INSTALAR-038.sh
+<PLACEHOLDER-SHA256-ROLLBACK-038.sh>  ROLLBACK-038.sh
+<PLACEHOLDER-SHA256-VALIDAR-038.sh>  VALIDAR-038.sh

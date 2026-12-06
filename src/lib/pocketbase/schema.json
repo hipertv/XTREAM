@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T12:27:24.133Z",
+  "generatedAt": "2026-12-06T22:39:58.647Z",
   "collections": [
     {
       "name": "users",
@@ -169,8 +169,8 @@
       "name": "xui_servers",
       "type": "base",
       "apiRules": {
-        "list": "@request.auth.id != \"\" && (@request.auth.role = \"superadmin\" || tenant_id = @request.auth.tenant_id)",
-        "view": "@request.auth.id != \"\" && (@request.auth.role = \"superadmin\" || tenant_id = @request.auth.tenant_id)",
+        "list": "@request.auth.id != \"\" && (@request.auth.role = \"admin\" || @request.auth.role = \"superadmin\" || tenant_id = @request.auth.tenant_id)",
+        "view": "@request.auth.id != \"\" && (@request.auth.role = \"admin\" || @request.auth.role = \"superadmin\" || tenant_id = @request.auth.tenant_id)",
         "create": "@request.auth.id != \"\" && @request.auth.role != \"\" && @request.body.tenant_id = @request.auth.tenant_id",
         "update": "@request.auth.id != \"\" && tenant_id = @request.auth.tenant_id && @request.auth.role != \"support\"",
         "delete": "@request.auth.id != \"\" && tenant_id = @request.auth.tenant_id && @request.auth.role = \"admin\""
