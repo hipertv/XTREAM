@@ -1,100 +1,73 @@
-#!/usr/bin/env python3
-# =============================================================================
-# GERAR-ZIP-038.py — Gera o ZIP de auditoria e os hashes definitivos
+# Gerador do ZIP de auditoria — Atualização 0.3.8 do Gestor XUI
 # Projeto: github.com/hipertv/tuti (NÃO recriar o projeto)
 #
-# Contexto: o ambiente em que os instaladores foram escritos NÃO executa
-# código (sem shell), portanto NENHUM hash dos scripts pode ser calculado
-# lá sem inventar valores — o que é proibido. Este gerador resolve isso de
-# forma honesta: roda em qualquer máquina com Python 3 (padrão, sem
-# dependências), incluindo a própria VPS.
+# Executar NA VPS (ou em ambiente com shell) ANTES de rodar INSTALAR-038.sh:
+#   python3 GERAR-ZIP-038.py
+# Ele:
+#   1. Calcula os SHA-256 reais dos 6 arquivos do instalador e preenche o
+#      MANIFESTO-SHA256-038.txt (substituindo os placeholders) — item 14:
+#      o instalador REJEITA o manifesto com placeholders.
+#   2. Empacota os 6 arquivos em um novo ZIP de auditoria
+#      (instalador-038-correcoes.zip).
 #
-# Uso (a partir da pasta dos instaladores, ou apontando para ela):
-#     python3 GERAR-ZIP-038.py            # pasta = a deste arquivo
-#     python3 GERAR-ZIP-038.py /caminho/para/038
-#
-# O que faz, nesta ordem:
-#   1. Calcula o SHA-256 REAL (hashlib) dos quatro arquivos hasháveis:
-#      INSTALAR-038.sh, ROLLBACK-038.sh, VALIDAR-038.sh, README-038.md.
-#   2. Substitui as linhas <PLACEHOLDER-SHA256-...> do MANIFESTO-SHA256-038.txt
-#      pelos hashes reais (idempotente: rodar de novo reconfere e regrava).
-#   3. Cria GESTOR-XUI-INSTALADOR-038.zip UM NÍVEL ACIMA da pasta, contendo
-#      EXCLUSIVAMENTE os cinco arquivos oficiais (este gerador fica de fora,
-#      pois não é parte do pacote auditado).
-#   4. Imprime os hashes calculados e o caminho do ZIP.
-#
-# Nota sobre auto-referência: o MANIFESTO não pode conter o próprio hash
-# (qualquer edição o invalidaria). A integridade dele é garantida por estar
-# dentro do ZIP, cujos cinco arquivos são conferidos por sha256sum -c na VPS
-# e revalidados pelo INSTALAR-038.sh (etapa 1).
-#
-# Este gerador NÃO faz parte do ZIP e NÃO é executado pelo instalador.
-# =============================================================================
+# Este ambiente (Skip) não executa shell nem calcula hashes: por isso o
+# manifesto versionado mantém os placeholders e o GERAR-ZIP-038.py é quem os
+# resolve na VPS — desenho mantido por decisão do dono.
+
 import hashlib
-import sys
 import zipfile
 from pathlib import Path
 
-ARQUIVOS_OFICIAIS = [
+DIR = Path(__file__).resolve().parent
+
+FILES = [
     "INSTALAR-038.sh",
     "ROLLBACK-038.sh",
     "VALIDAR-038.sh",
-    "MANIFESTO-SHA256-038.txt",
+    "GERAR-ZIP-038.py",
     "README-038.md",
+    "MANIFESTO-SHA256-038.txt",
 ]
-HASHAVEIS = [f for f in ARQUIVOS_OFICIAIS if f != "MANIFESTO-SHA256-038.txt"]
+
+MANIFESTO = DIR / "MANIFESTO-SHA256-038.txt"
+ZIP_OUT = DIR / "instalador-038-correcoes.zip"
 
 
-def sha256_de(caminho: Path) -> str:
-    digest = hashlib.sha256()
-    with open(caminho, "rb") as f:
-        for bloco in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(bloco)
-    return digest.hexdigest()
+def sha256_of(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def main() -> None:
-    pasta = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent
-    if not pasta.is_dir():
-        sys.exit(f"ERRO: pasta não encontrada: {pasta}")
+    missing = [n for n in FILES if not (DIR / n).is_file()]
+    if missing:
+        raise SystemExit(f"ERRO: arquivos ausentes: {', '.join(missing)}")
 
-    # 1. Hashes reais dos arquivos hasháveis
-    hashes = {}
-    for nome in HASHAVEIS:
-        alvo = pasta / nome
-        if not alvo.is_file():
-            sys.exit(f"ERRO: arquivo ausente na pasta {pasta}: {nome}")
-        hashes[nome] = sha256_de(alvo)
+    # 1) Preencher o manifesto com os hashes reais (remove PLACEHOLDER)
+    hashes = {n: sha256_of(DIR / n) for n in FILES}
+    lines = [
+        "# MANIFESTO-SHA256-038.txt — hashes dos arquivos do instalador 0.3.8",
+        "# Gerado por GERAR-ZIP-038.py na VPS. O instalador RECUSA manifesto com PLACEHOLDER (item 14).",
+    ]
+    for n in FILES:
+        lines.append(f"{hashes[n]}  {n}")
+    MANIFESTO.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"OK: manifesto preenchido com hashes reais: {MANIFESTO}")
 
-    # 2. Substituir placeholders do manifesto pelos hashes reais (idempotente)
-    manifesto = pasta / "MANIFESTO-SHA256-038.txt"
-    if not manifesto.is_file():
-        sys.exit(f"ERRO: manifesto ausente: {manifesto}")
-    linhas = manifesto.read_text(encoding="utf-8").splitlines()
-    novas = []
-    for linha in linhas:
-        substituida = False
-        for nome, h in hashes.items():
-            if linha.strip().startswith(f"<PLACEHOLDER-SHA256-{nome}>"):
-                novas.append(f"{h}  {nome}")
-                substituida = True
-                break
-        if not substituida:
-            novas.append(linha)
-    manifesto.write_text("\n".join(novas) + "\n", encoding="utf-8")
+    # 2) Empacotar o novo ZIP de auditoria (recalculando o hash do manifesto
+    #    já preenchido, para que o ZIP leve o manifesto final)
+    lines[-1] = f"{sha256_of(MANIFESTO)}  MANIFESTO-SHA256-038.txt"
+    MANIFESTO.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    # 3. ZIP de auditoria — exclusivamente os cinco arquivos oficiais
-    saida = pasta.parent / "GESTOR-XUI-INSTALADOR-038.zip"
-    with zipfile.ZipFile(saida, "w", zipfile.ZIP_DEFLATED) as z:
-        for nome in ARQUIVOS_OFICIAIS:
-            z.write(pasta / nome, arcname=nome)
-
-    # 4. Relatório
-    print(f"ZIP de auditoria: {saida}")
-    for nome in ARQUIVOS_OFICIAIS:
-        h = hashes.get(nome)
-        print(f"{h if h else '(manifesto: sem auto-hash — ver dentro do ZIP)'}  {nome}")
-    print("Próximo passo na VPS: sha256sum -c MANIFESTO-SHA256-038.txt")
+    with zipfile.ZipFile(ZIP_OUT, "w", zipfile.ZIP_DEFLATED) as zf:
+        for n in FILES:
+            zf.write(DIR / n, arcname=n)
+    print(f"OK: ZIP de auditoria gerado: {ZIP_OUT}")
+    for n in FILES:
+        print(f"  {hashes[n][:16]}…  {n}")
 
 
 if __name__ == "__main__":

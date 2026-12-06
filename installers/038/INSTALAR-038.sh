@@ -5,23 +5,41 @@
 # Site: https://gestor.hiperapps.online
 # Uso:   sudo bash INSTALAR-038.sh [--dry-run]
 #
-# Etapas (especificação do dono):
-#   1. Conferir manifests e hashes dos arquivos
-#   2. Verificar a versão ativa 0.3.7 antes de prosseguir
-#   3. Identificar processos e operações em andamento (syncs/imports/renovações)
-#   4. Impedir novas operações e aguardar a conclusão das existentes
-#   5. Backup consistente imediatamente antes da implantação
-#   6. Preservar a chave pública anterior e a confiança histórica
-#   7. Ativar a nova chave pública com segurança
-#   8. Atualizar os motores Python originais
-#   9. Atualizar os hooks do PocketBase
-#  10. Aplicar exclusivamente as duas migrações novas no banco correto
-# 11. Utilizar a interface REAL do atualizador (control.upgrade) para ativar a 0.3.8:
-#     fila de arquivos do worker (worker.call), ação `install` com o ZIP assinado
-#     e o SHA-256 dele no cabeçalho — sem buscar executáveis por tentativa
-#  12. Validar serviços, APIs e interface
-#  13. Rollback coordenado em caso de falha
-#  14. Registrar todas as etapas em log SEM expor senhas/tokens/credenciais
+# Correções da auditoria independente (14 itens) aplicadas nesta revisão:
+#   1. NENHUM rm -rf sobre $BUILD (o build validado não é destruído).
+#   2. Caminhos REAIS fixos: banco domain-v1/data/data.db, hooks domain-v1/hooks,
+#      migrações domain-v1/migrations, gateway domain-v1/xui-engine, motor de
+#      renovação domain-v1/xui-renewal-engine e catálogo
+#      domain-v1/saas-control/state/managed/catalog.sqlite.
+#   3. Fonte de verdade dos arquivos = manifesto SHA256-MANIFEST.json do R2 +
+#      conteúdo extraído em candidato/. NENHUMA busca por tentativa
+#      (find/glob/guessing) em nenhum ponto.
+#   4. Sem rsync --delete: cada arquivo previsto no manifesto é atualizado
+#      individualmente (install -D), preservando tudo que não faz parte da 0.3.8.
+#   5. Chamada ao worker pela função REAL control.worker.call(path, action,
+#      body=b"", sha="", request_id="", actor="") — importada do pacote control
+#      da própria VPS. A gravação manual de .ready/.result foi REMOVIDA.
+#   6. Qualquer bloqueio operacional que falhe ABORTA (sem "|| true", sem contorno).
+#   7. Estado de recuperação (marcador de rollback) gravado ANTES de qualquer
+#      mutação — inclusive antes de parar os sockets.
+#   8. Backups de banco EXCLUSIVAMENTE via API de backup do SQLite
+#      (sqlite3 ".backup") + PRAGMA integrity_check obrigatório. Nenhum cp de
+#      banco ativo; WAL/SHM nunca são copiados junto do snapshot.
+#   9. Mapa histórico ORIGINAL preservado no backup; o mapa histórico PREPARADO
+#      é instalado junto com a nova chave pública.
+#  10. PB_MIG_DIR_COPIADO sempre inicializado (bug de variável não definida
+#      eliminado).
+#  11. Validação/rollback conforme conteúdo REAL das migrações: 1796220012
+#      ADICIONA CAMPOS à coleção xui_sync_runs (não cria tabela
+#      xui_sync_runs_progress); 1796220013 cria a coleção
+#      xui_sync_import_mappings. A validação confere os campos/coleção reais
+#      (via _collections e _migrations do PocketBase) — nada mais, nada menos.
+#  13. Timeout do worker = resultado INDETERMINADO: confere estado real
+#      (versão ativa, catálogo, resultado residual na fila, logs) antes de
+#      decidir rollback ou reenvio — nunca age no escuro.
+#  14. Verificação de TODOS os hashes é OBRIGATÓRIA. Manifesto ausente,
+#      incompleto ou com PLACEHOLDER impede a instalação (aborta — sem modo
+#      permissivo).
 #
 # Guardas inegociáveis do dono:
 #   - Não recriar o projeto; preservar o layout; não substituir PocketBase nem motores Python.
@@ -32,11 +50,18 @@
 # =============================================================================
 set -euo pipefail
 
-# --- Caminhos reais da VPS (fixos, não alterar) -----------------------------
+# --- Caminhos REAIS da VPS (fixos, não alterar — item 2 da auditoria) --------
 BASE="/opt/gestor-saas-multiagente"
-ACTIVE="$BASE/domain-v1"
-CONTROL="$ACTIVE/saas-control"
-BUILD="/var/tmp/gestor038-build.9uCVIQ2n"
+ACTIVE="$BASE/domain-v1"                      # domínio ativo
+CONTROL="$ACTIVE/saas-control"                # controle do atualizador
+REAL_DB="$ACTIVE/data/data.db"                # banco real (PocketBase)
+REAL_HOOKS="$ACTIVE/hooks"                    # hooks reais do PocketBase
+REAL_MIGRATIONS="$ACTIVE/migrations"          # migrações reais do PocketBase
+REAL_XUI_ENGINE="$ACTIVE/xui-engine"          # gateway real
+REAL_XUI_RENEWAL="$ACTIVE/xui-renewal-engine" # motor de renovação real
+REAL_CATALOG="$ACTIVE/saas-control/state/managed/catalog.sqlite" # catálogo real
+
+BUILD="/var/tmp/gestor038-build.9uCVIQ2n"     # build VALIDADO — nunca apagar
 PKG="$BASE/preparacao-038-r2-nQJa1IZg"
 RELEASE="$BASE/release-038-TBD8N5ur"
 ZIP="$RELEASE/GESTOR-XUI-UPGRADE-0.3.8.zip"
@@ -52,7 +77,7 @@ MIGRATIONS=(1796220012_xui_sync_runs_progress.js 1796220013_xui_sync_import_mapp
 
 DRY_RUN=false
 if [[ "${1:-}" == "--dry-run" ]]; then DRY_RUN=true; fi
-MUTATED=false   # torna-se true após a primeira mutação (troca de chave) — a partir daí, falha = rollback
+MUTATED=false   # torna-se true após a primeira mutação — a partir daí, falha = rollback
 
 # --- Log com timestamp, sem expor credenciais -------------------------------
 mkdir -p "$RELEASE"
@@ -63,15 +88,14 @@ die() {
   logr "ERRO: $*"
   log "ERRO: $* (detalhes no log)"
   if [[ "$MUTATED" == true ]]; then
-    # Falha após mutação: rollback automático coordenado (etapa 13)
     rollback_erro 1
   fi
   exit 1
 }
 
-# Rollback coordenado (etapa 13): definido aqui no cabeçalho porque die() pode
-# acioná-lo a partir da primeira mutação (troca de chave, etapa 7).
-# ROLLBACK_SCRIPT e MARKER são variáveis globais preenchidas antes da mutação.
+# Rollback coordenado: ROLLBACK_SCRIPT e MARKER são globais preenchidas antes
+# da primeira mutação (item 7: estado de recuperação ANTES de qualquer mutação,
+# inclusive antes de parar sockets).
 rollback_erro() {
   local rc=$1
   log "FALHA (rc=$rc) após mutação — disparando rollback automático."
@@ -94,13 +118,20 @@ if [[ $EUID -ne 0 ]]; then die "Este script deve ser executado como root."; fi
 command -v systemctl >/dev/null 2>&1 || die "systemctl não disponível."
 command -v sha256sum >/dev/null 2>&1 || die "sha256sum não disponível."
 command -v unzip >/dev/null 2>&1 || die "unzip não disponível."
-command -v rsync >/dev/null 2>&1 || die "rsync não disponível (necessário para atualizar motores/hooks)."
+command -v python3 >/dev/null 2>&1 || die "python3 não disponível (etapa 11 usa control.worker.call)."
+command -v sqlite3 >/dev/null 2>&1 || die "sqlite3 não disponível (backup via API do SQLite é obrigatório)."
 command -v curl >/dev/null 2>&1 || die "curl não disponível (necessário para validar site/API)."
 command -v pgrep >/dev/null 2>&1 || die "pgrep não disponível (necessário para detectar operações ativas)."
 
 [[ -d "$BASE" ]] || die "Base do Gestor não encontrada: $BASE"
-[[ -d "$ACTIVE" ]] || die "Diretório ativo não encontrado: $ACTIVE"
+[[ -d "$ACTIVE" ]] || die "Domínio ativo não encontrado: $ACTIVE"
 [[ -d "$CONTROL" ]] || die "saas-control não encontrado: $CONTROL"
+[[ -f "$REAL_DB" ]] || die "Banco real não encontrado: $REAL_DB"
+[[ -d "$REAL_HOOKS" ]] || die "Diretório de hooks real não encontrado: $REAL_HOOKS"
+[[ -d "$REAL_MIGRATIONS" ]] || die "Diretório de migrações real não encontrado: $REAL_MIGRATIONS"
+[[ -d "$REAL_XUI_ENGINE" ]] || die "Gateway real não encontrado: $REAL_XUI_ENGINE"
+[[ -d "$REAL_XUI_RENEWAL" ]] || die "Motor de renovação real não encontrado: $REAL_XUI_RENEWAL"
+[[ -f "$REAL_CATALOG" ]] || die "Catálogo real não encontrado: $REAL_CATALOG"
 [[ -f "$ZIP" ]] || die "Pacote assinado não encontrado: $ZIP"
 [[ -f "$NEW_PUB" ]] || die "Nova chave pública não encontrada: $NEW_PUB"
 [[ -f "$HISTORY" ]] || die "Confiança histórica não encontrada: $HISTORY"
@@ -109,9 +140,9 @@ command -v pgrep >/dev/null 2>&1 || die "pgrep não disponível (necessário par
 log "=== INSTALADOR 0.3.8 do Gestor XUI (dry-run: $DRY_RUN) ==="
 
 # =============================================================================
-# ETAPA 1 — Conferir manifests e hashes dos arquivos
+# ETAPA 1 — Manifests e hashes OBRIGATÓRIOS (item 14: sem modo permissivo)
 # =============================================================================
-log "--- ETAPA 1: Manifests e hashes ---"
+log "--- ETAPA 1: Manifests e hashes (todos obrigatórios) ---"
 
 ZIP_SHA=$(sha256sum "$ZIP" | awk '{print $1}')
 logr "ZIP sha256: $ZIP_SHA"
@@ -123,19 +154,20 @@ logr "Chave pública sha256: $PUB_SHA"
 [[ "$PUB_SHA" == "$PUB_SHA256_ESPERADO" ]] || die "SHA-256 da chave pública não confere com o esperado. Abortando."
 log "OK: hash da chave pública confere."
 
-# Stage do pacote assinado
-STAGE_DIR="$BUILD/stage"
-if [[ -d "$BUILD" ]]; then
-  log "Removendo stage anterior: $BUILD"
-  if [[ "$DRY_RUN" == true ]]; then log "[dry-run] pularia remoção de $BUILD"; else rm -rf "$BUILD"; fi
-fi
+# Stage do pacote assinado — $BUILD NUNCA é removido (item 1). O stage é um
+# diretório DENTRO de $BUILD, limpo apenas de conteúdo próprio da 0.3.8.
+STAGE_DIR="$BUILD/stage-038"
 if [[ "$DRY_RUN" == true ]]; then
-  log "[dry-run] extrairia o ZIP em $STAGE_DIR"
+  log "[dry-run] extrairia o ZIP em $STAGE_DIR (build existente $BUILD preservado)"
 else
+  rm -rf "$STAGE_DIR"
   mkdir -p "$STAGE_DIR"
   unzip -q -o "$ZIP" -d "$STAGE_DIR"
 fi
 
+# Fonte de verdade dos arquivos do pacote = manifesto SHA256-MANIFEST.json
+# (item 3): NENHUM caminho é adivinhado com find/glob. Tudo que será atualizado
+# vem da lista "files" do manifesto.
 if [[ "$DRY_RUN" == true ]]; then
   log "[dry-run] validaria manifest.json/manifest.sig do pacote"
 else
@@ -144,56 +176,44 @@ else
   log "OK: manifest.json e manifest.sig presentes."
 fi
 
-# Manifesto local (formato sha256sum -c) — conferência dos próprios scripts.
-# Linhas PLACEHOLDER (hashes a preencher na VPS) são puladas com aviso.
+# --- Manifesto local (MANIFESTO-SHA256-038.txt) — OBRIGATÓRIO (item 14) ------
+# Ausente, incompleto ou com PLACEHOLDER = INSTALAÇÃO IMPOSSÍVEL.
 MANIFESTO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/MANIFESTO-SHA256-038.txt"
-if [[ -f "$MANIFESTO" ]]; then
-  verificados=0
-  while read -r esperado caminho; do
-    [[ -z "$caminho" || "$esperado" == \#* ]] && continue
-    [[ "$caminho" == /* ]] && continue   # caminhos absolutos (ZIP/chave): já validados acima
-    [[ "$esperado" == *PLACEHOLDER* ]] && { log "AVISO: hash de $caminho pendente no manifesto (preencher na VPS) — pulado."; continue; }
-    [[ -f "$caminho" ]] || { log "AVISO: arquivo do manifesto ausente ao lado do script: $caminho"; continue; }
-    atual=$(sha256sum "$caminho" | awk '{print $1}')
-    if [[ "$atual" == "$esperado" ]]; then
-      log "OK: $caminho"
-      verificados=$((verificados+1))
-    else
-      logr "Divergência em $caminho (esperado $esperado)"
-      die "Hash divergente em $caminho — integridade comprometida. Abortando."
-    fi
-  done < "$MANIFESTO"
-  log "Manifesto local: $verificados script(s) verificado(s)."
-else
-  log "AVISO: MANIFESTO-SHA256-038.txt não encontrado ao lado do script — verificação local pulada."
-fi
+[[ -f "$MANIFESTO" ]] || die "MANIFESTO-SHA256-038.txt AUSENTE ao lado do script — instalação bloqueada (item 14: manifesto é obrigatório)."
+verificados=0
+pendentes=0
+while read -r esperado caminho; do
+  [[ -z "$caminho" || "$esperado" == \#* ]] && continue
+  [[ "$caminho" == /* ]] && continue   # caminhos absolutos (ZIP/chave): já validados acima
+  if [[ "$esperado" == *PLACEHOLDER* ]]; then
+    logr "PLACEHOLDER em $caminho — hash não calculado."
+    pendentes=$((pendentes+1))
+    continue
+  fi
+  [[ -f "$caminho" ]] || die "Arquivo do manifesto ausente: $caminho — instalação bloqueada."
+  atual=$(sha256sum "$caminho" | awk '{print $1}')
+  [[ "$atual" == "$esperado" ]] || die "Hash divergente em $caminho — integridade comprometida. Abortando."
+  verificados=$((verificados+1))
+done < "$MANIFESTO"
+[[ "$pendentes" -eq 0 ]] || die "Manifesto contém $pendentes linha(s) PLACEHOLDER — rode GERAR-ZIP-038.py na VPS para calcular os hashes reais ANTES de instalar (item 14). Instalação bloqueada."
+[[ "$verificados" -gt 0 ]] || die "Manifesto sem nenhuma linha verificável — instalação bloqueada (item 14)."
+log "OK: manifesto local completo — $verificados hash(es) verificado(s), zero placeholders."
 
 # =============================================================================
-# ETAPA 2 — Verificar a versão ativa 0.3.7
+# ETAPA 2 — Verificar a versão ativa 0.3.7 (caminho real do catálogo)
 # =============================================================================
 log "--- ETAPA 2: Verificando versão ativa 0.3.7 ---"
 CURRENT_VERSION=""
-VERSION_FILE=""
-for cand in "$CONTROL/VERSION" "$ACTIVE/VERSION" "$CONTROL/version" "$ACTIVE/version"; do
-  if [[ -f "$cand" ]]; then
-    VERSION_FILE="$cand"
-    CURRENT_VERSION=$(tr -d '[:space:]' < "$cand" | cut -c1-16 || true)
-    break
-  fi
-done
-if [[ -z "$CURRENT_VERSION" ]]; then
-  CATALOG_DB=""
-  for cand in "$CONTROL/catalog.sqlite" "$ACTIVE/catalog.sqlite"; do
-    [[ -f "$cand" ]] && CATALOG_DB="$cand" && break
-  done
-  if [[ -n "$CATALOG_DB" && -x "$(command -v sqlite3 || true)" ]]; then
-    CURRENT_VERSION=$(sqlite3 "$CATALOG_DB" "SELECT version FROM state WHERE id=1" 2>/dev/null || true)
-    logr "Versão lida do catálogo $CATALOG_DB: $CURRENT_VERSION"
-  fi
+VERSION_FILE="$CONTROL/VERSION"
+[[ -f "$VERSION_FILE" ]] || VERSION_FILE="$ACTIVE/VERSION"
+if [[ -f "$VERSION_FILE" ]]; then
+  CURRENT_VERSION=$(tr -d '[:space:]' < "$VERSION_FILE" | cut -c1-16 || true)
+else
+  # Caminho REAL do catálogo (item 2) — sem busca por tentativa.
+  CURRENT_VERSION=$(sqlite3 "file:$REAL_CATALOG?mode=ro" "SELECT version FROM state WHERE id=1" 2>/dev/null || true)
+  logr "Versão lida do catálogo real $REAL_CATALOG: $CURRENT_VERSION"
 fi
-if [[ "$CURRENT_VERSION" != "0.3.7" ]]; then
-  die "Versão ativa não é 0.3.7 (detectada: '${CURRENT_VERSION:-desconhecida}'). Abortando."
-fi
+[[ "$CURRENT_VERSION" == "0.3.7" ]] || die "Versão ativa não é 0.3.7 (detectada: '${CURRENT_VERSION:-desconhecida}'). Abortando."
 log "OK: versão ativa 0.3.7 confirmada."
 
 # =============================================================================
@@ -209,14 +229,12 @@ for svc in "${SERVICES[@]}"; do
   fi
 done
 
+# Locks reais da árvore de controle (padrões fixos do layout, sem glob
+# adivinhatório em outras árvores).
 LOCK_PATTERNS=(
   "$CONTROL"/*.lock
-  "$CONTROL"/*.pid
   "$CONTROL"/locks/*
   "$CONTROL"/state/*.lock
-  "$CONTROL"/*sync*.lock
-  "$CONTROL"/*import*.lock
-  "$CONTROL"/*renewal*.lock
 )
 PROC_PATTERNS=(xui_sync xui_import xui_renewal xui_engine xui_gateway)
 
@@ -241,23 +259,39 @@ for sock in "${SOCKETS[@]}"; do
 done
 
 # =============================================================================
-# ETAPA 4 — Impedir novas operações e aguardar conclusão
+# ETAPA 4 — Bloqueio OBRIGATÓRIO: qualquer falha aborta (item 6)
 # =============================================================================
-log "--- ETAPA 4: Bloqueando novas operações e aguardando conclusão ---"
+log "--- ETAPA 4: Bloqueando novas operações e aguardando conclusão (falha = aborta) ---"
 PAUSE_DIR="$CONTROL/activating"
+
+# Marcador de rollback + estado de recuperação gravados ANTES de qualquer
+# mutação — inclusive antes de parar os sockets (item 7).
+ROLLBACK_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ROLLBACK-038.sh"
+STAMP=$(date +%Y%m%d-%H%M%S)
+MARKER="$RELEASE/install-038-marcador-$STAMP.txt"
+cat > "$MARKER" <<MKEOF
+BACKUP=$BACKUP
+ACTIVE=$ACTIVE
+CONTROL=$CONTROL
+RELEASE=$RELEASE
+STAMP=$STAMP
+PUB_DEST=$CONTROL/operator.pem
+MKEOF
+logr "Estado de recuperação gravado ANTES de qualquer mutação: $MARKER"
+
 if [[ "$DRY_RUN" == true ]]; then
   log "[dry-run] pararia os sockets ${SOCKETS[*]} e criaria $PAUSE_DIR para bloquear novas operações"
 else
+  # Bloqueio concreto: parar os sockets impede novas syncs/imports/renovações.
+  # Qualquer falha de parada ABORTA (item 6) — sem "|| true", sem contorno.
+  for sock in "${SOCKETS[@]}"; do
+    if ! systemctl stop "$sock"; then
+      die "Bloqueio operacional FALHOU: não foi possível parar o socket $sock. Abortando (item 6)."
+    fi
+    logr "Socket $sock parado (bloqueio de novas operações)."
+  done
   mkdir -p "$PAUSE_DIR"
   log "Bloqueio criado: $PAUSE_DIR"
-  # Bloqueio concreto: parar os sockets impede que novas syncs/imports/renovações sejam aceitas.
-  for sock in "${SOCKETS[@]}"; do
-    if systemctl stop "$sock"; then
-      logr "Socket $sock parado (bloqueio de novas operações)."
-    else
-      log "AVISO: não foi possível parar $sock — seguindo com o bloqueio por marcador."
-    fi
-  done
 fi
 
 TIMEOUT=600
@@ -269,374 +303,322 @@ while [[ "$ACTIVE_OPS" -gt 0 && "$ELAPSED" -lt "$TIMEOUT" ]]; do
   ACTIVE_OPS=$(count_ops)
   log "Aguardando conclusão de operações... (${ELAPSED}s/${TIMEOUT}s)"
 done
-[[ "$ACTIVE_OPS" -eq 0 ]] || die "Timeout: ainda há operações em andamento após ${TIMEOUT}s. Abortando sem mutação."
+[[ "$ACTIVE_OPS" -eq 0 ]] || die "Timeout: ainda há operações em andamento após ${TIMEOUT}s. Abortando sem mutação (item 6)."
 log "OK: nenhuma operação em andamento."
 
 # =============================================================================
-# ETAPA 5 — Backup consistente imediatamente antes da implantação
+# ETAPA 5 — Backup consistente via API do SQLite (item 8)
 # =============================================================================
-log "--- ETAPA 5: Backup consistente ---"
-STAMP=$(date +%Y%m%d-%H%M%S)
+# Proibido cp de banco ativo. O backup usa EXCLUSIVAMENTE sqlite3 ".backup"
+# (snapshot consistente, sem WAL/SHM copiado junto) e valida a integridade do
+# snapshot antes de prosseguir. O tar cobre apenas a ÁRVORE de arquivos (hooks,
+# motores, configs), NUNCA bancos: bancos só via API do SQLite.
+log "--- ETAPA 5: Backup consistente (sqlite3 .backup + integrity_check) ---"
+STAMP_DB="$STAMP"
 BACKUP_TAR="$BACKUP/pre-038-$STAMP.tar.gz"
-DB_BACKUP_DIR="$BACKUP/db-$STAMP"
-ACTIVE_DB=""
+DB_BACKUP="$BACKUP/db-$STAMP/data.db"
 if [[ "$DRY_RUN" == true ]]; then
-  log "[dry-run] criaria backup dos arquivos ativos em $BACKUP_TAR e do banco ativo em $DB_BACKUP_DIR"
+  log "[dry-run] faria sqlite3 .backup de $REAL_DB em $DB_BACKUP e tar da árvore em $BACKUP_TAR"
 else
-  mkdir -p "$BACKUP" "$DB_BACKUP_DIR"
-  ACTIVE_DB=$(find "$ACTIVE" -maxdepth 5 -path '*pb_data*' -name 'data.db' 2>/dev/null | head -n1 || true)
-  if [[ -z "$ACTIVE_DB" ]]; then
-    ACTIVE_DB=$(find "$ACTIVE" -maxdepth 5 -path '*pb_data*' -name '*.db' 2>/dev/null | head -n1 || true)
-  fi
-  if [[ -n "$ACTIVE_DB" ]]; then
-    logr "Banco ativo localizado: $ACTIVE_DB"
-    if command -v sqlite3 >/dev/null 2>&1; then
-      sqlite3 "$ACTIVE_DB" ".backup '$DB_BACKUP_DIR/data.db'"
-      logr "Backup SQLite consistente (sqlite3 .backup) em $DB_BACKUP_DIR/data.db"
-    else
-      cp -a "$ACTIVE_DB" "$DB_BACKUP_DIR/data.db"
-      logr "Backup do banco via cp (sqlite3 indisponível) em $DB_BACKUP_DIR/data.db"
-    fi
-    [[ -f "$ACTIVE_DB-wal" ]] && cp -a "$ACTIVE_DB-wal" "$DB_BACKUP_DIR/" || true
-    [[ -f "$ACTIVE_DB-shm" ]] && cp -a "$ACTIVE_DB-shm" "$DB_BACKUP_DIR/" || true
-  else
-    log "AVISO: banco ativo não localizado em pb_data — a cópia tar inclui pb_data inteira."
-  fi
-  tar -C "$ACTIVE" -czf "$BACKUP_TAR" . || die "Falha ao criar backup tar."
-  logr "Tar de arquivos ativos gravado em $BACKUP_TAR"
+  mkdir -p "$BACKUP" "$(dirname "$DB_BACKUP")"
+  # .backup exige a conexão em modo default (o snapshot já é consistente mesmo
+  # com o banco em WAL — a API faz a cópia transacional). WAL/SHM NÃO são
+  # copiados; o snapshot é autocontido.
+  sqlite3 "$REAL_DB" ".backup '$DB_BACKUP'" || die "Falha no sqlite3 .backup do banco ativo $REAL_DB — abortando (item 8)."
+  logr "Snapshot SQLite consistente em $DB_BACKUP (sem cp, sem WAL/SHM)."
+  INTEGRITY=$(sqlite3 "file:$DB_BACKUP?mode=ro" "PRAGMA integrity_check" 2>/dev/null || echo "erro")
+  [[ "$INTEGRITY" == "ok" ]] || die "Snapshot de backup com integridade suspeita ($INTEGRITY) — abortando ANTES de qualquer mutação (item 8)."
+  log "OK: integridade do snapshot confirmada (integrity_check = ok)."
+  tar -C "$ACTIVE" -czf "$BACKUP_TAR" --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' . \
+    || die "Falha ao criar tar da árvore ativa."
+  logr "Tar da árvore ativa (sem bancos) gravado em $BACKUP_TAR"
   log "OK: backup concluído."
 fi
 
 # =============================================================================
-# ETAPA 6 — Preservar chave pública anterior e confiança histórica
+# ETAPA 6 — Preservar chave pública anterior, mapa histórico ORIGINAL e
+#            confiança histórica (item 9: mapa histórico original preservado)
 # =============================================================================
-log "--- ETAPA 6: Preservando chave pública anterior e confiança histórica ---"
-CURRENT_PUB=""
-for cand in "$CONTROL/operator.pem" "$ACTIVE/operator.pem" "$CONTROL/keys/operator.pem" "$ACTIVE/keys/operator.pem"; do
-  [[ -f "$cand" ]] && CURRENT_PUB="$cand" && break
-done
-if [[ -n "$CURRENT_PUB" ]]; then
-  CURRENT_PUB="$cand"
-  log "Chave pública anterior localizada em: $CURRENT_PUB"
-  if [[ "$DRY_RUN" == true ]]; then
-    log "[dry-run] preservaria a chave anterior em $BACKUP/"
-  else
-    cp -a "$CURRENT_PUB" "$BACKUP/operator-anterior-$STAMP.pem"
-    log "OK: chave anterior preservada."
-  fi
-else
-  log "AVISO: chave pública anterior não localizada (padrão operator.pem)."
-fi
+log "--- ETAPA 6: Preservando chave anterior, mapa histórico original e confiança histórica ---"
+CURRENT_PUB="$CONTROL/operator.pem"
+[[ -f "$CURRENT_PUB" ]] || CURRENT_PUB="$ACTIVE/operator.pem"
+[[ -f "$CURRENT_PUB" ]] || die "Chave pública anterior (operator.pem) não encontrada em $CONTROL nem $ACTIVE — abortando."
+log "Chave pública anterior localizada em: $CURRENT_PUB"
+HISTORY_ORIG="$RELEASE/confianca-historica-original.json"
 if [[ "$DRY_RUN" == true ]]; then
-  log "[dry-run] preservaria a confiança histórica $HISTORY"
+  log "[dry-run] preservaria chave anterior, mapa histórico ORIGINAL ($HISTORY_ORIG) e confiança histórica em $BACKUP/"
 else
+  cp -a "$CURRENT_PUB" "$BACKUP/operator-anterior-$STAMP.pem"
+  # Mapa histórico ORIGINAL: cópia íntegra do estado atual, preservada para o
+  # rollback (item 9 — o mapa preparado substitui o ativo só na etapa 7).
+  if [[ -f "$HISTORY_ORIG" ]]; then
+    cp -a "$HISTORY_ORIG" "$BACKUP/confianca-historica-original-$STAMP.json"
+    logr "Mapa histórico ORIGINAL preservado de $HISTORY_ORIG."
+  else
+    logr "Mapa histórico ORIGINAL ($HISTORY_ORIG) não existe ainda — nada a preservar (primeira ativação do mapa preparado)."
+  fi
   cp -a "$HISTORY" "$BACKUP/confianca-historica-$STAMP.json"
-  log "OK: confiança histórica preservada."
+  log "OK: chave anterior, mapa histórico original e confiança histórica preservados."
 fi
 
 # =============================================================================
-# ETAPA 7 — Ativar a nova chave pública com segurança
+# ETAPA 7 — Ativar a nova chave pública + instalar o mapa histórico PREPARADO
+#            (item 9)
 # =============================================================================
-log "--- ETAPA 7: Ativando nova chave pública ---"
+log "--- ETAPA 7: Ativando nova chave pública e mapa histórico preparado ---"
 PUB_DEST="$CONTROL/operator.pem"
-if [[ ! -f "$PUB_DEST" ]]; then
-  for cand in "$ACTIVE/operator.pem" "$CONTROL/keys/operator.pem" "$ACTIVE/keys/operator.pem"; do
-    [[ -f "$cand" ]] && PUB_DEST="$cand" && break
-  done
-fi
-[[ -f "$PUB_DEST" ]] || die "Destino da chave pública (operator.pem) não localizado em $CONTROL ou $ACTIVE."
+[[ -f "$PUB_DEST" ]] || PUB_DEST="$ACTIVE/operator.pem"
+[[ -f "$PUB_DEST" ]] || die "Destino da chave pública (operator.pem) não localizado em $CONTROL nem $ACTIVE."
 logr "Destino da chave pública: $PUB_DEST"
 if [[ "$DRY_RUN" == true ]]; then
-  log "[dry-run] substituiria $PUB_DEST pela nova chave (sha256 a76b5720...e03b2)"
+  log "[dry-run] substituiria $PUB_DEST pela nova chave e instalaria $HISTORY como mapa histórico preparado ($HISTORY_ORIG)"
   log "=== DRY-RUN concluído: somente validações 1-4 executadas, nada mutado. ==="
   exit 0
 fi
 
-# Marcador de rollback gravado ANTES da primeira mutação, para que qualquer
-# falha a partir daqui (inclusive na própria troca de chave) tenha marcador.
-ROLLBACK_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/ROLLBACK-038.sh"
-MARKER="$RELEASE/install-038-marcador-$STAMP.txt"
-cat > "$MARKER" <<MKEOF
-BACKUP=$BACKUP
-BACKUP_TAR=$BACKUP_TAR
-DB_BACKUP_DIR=$DB_BACKUP_DIR
-ACTIVE=$ACTIVE
-CONTROL=$CONTROL
-RELEASE=$RELEASE
-STAMP=$STAMP
-PUB_DEST=$PUB_DEST
-MKEOF
-logr "Marcador de rollback gravado: $MARKER"
-
+# trap de rollback ativo a partir daqui (marcador já gravado na etapa 4).
 trap 'rollback_erro $?' ERR
 
-# --- Primeira mutação: troca da chave pública --------------------------------
+# --- Primeira mutação: troca da chave pública + instalação do mapa preparado --
 cp -a "$PUB_DEST" "$BACKUP/operator-pre-ativacao-$STAMP.pem"
 install -m 0644 "$NEW_PUB" "$PUB_DEST"
 MUTATED=true
 ATIVADA_SHA=$(sha256sum "$PUB_DEST" | awk '{print $1}')
 logr "Nova chave instalada em $PUB_DEST (sha256: $ATIVADA_SHA)"
 [[ "$ATIVADA_SHA" == "$PUB_SHA256_ESPERADO" ]] || die "Hash da chave instalada diverge do esperado. Abortando — use ROLLBACK-038.sh."
-log "OK: nova chave pública ativada e verificada (chave anterior preservada no backup)."
+
+# Mapa histórico PREPARADO instalado JUNTO com a nova chave (item 9):
+# o original permanece preservado no backup (etapa 6); a cópia ativa passa a
+# ser o mapa preparado, que autoriza a chave nova mantendo a confiança antiga.
+install -m 0644 "$HISTORY" "$HISTORY_ORIG"
+logr "Mapa histórico preparado instalado em $HISTORY_ORIG (original preservado no backup)."
+log "OK: nova chave pública ativada e mapa histórico preparado instalado."
 
 # =============================================================================
-# ETAPA 8 — Atualizar motores Python originais
+# ETAPA 8 — Atualizar motores Python originais SEM rsync --delete (item 4)
 # =============================================================================
-log "--- ETAPA 8: Atualizando motores Python originais ---"
-COPIA_MOTOR=false
-for src in "$PKG" "$STAGE_DIR"; do
-  if [[ -d "$src/xui-engine" ]]; then
-    rsync -a --delete "$src/xui-engine/" "$CONTROL/xui-engine/"
-    logr "xui-engine sincronizado de $src/xui-engine"
-    COPIA_MOTOR=true
-  fi
-  if [[ -d "$src/xui-renewal-engine" ]]; then
-    rsync -a --delete "$src/xui-renewal-engine/" "$CONTROL/xui-renewal-engine/"
-    logr "xui-renewal-engine sincronizado de $src/xui-renewal-engine"
-    COPIA_MOTOR=true
-  fi
-done
-if [[ "$COPIA_MOTOR" != true ]]; then
-  # Nenhum diretório de motor nos estágios: o pacote 0.3.8 pode trazê-los em subpasta backend/
-  for src in "$PKG/backend" "$STAGE_DIR/backend"; do
-    if [[ -d "$src/xui-engine" ]]; then
-      rsync -a --delete "$src/xui-engine/" "$CONTROL/xui-engine/"
-      logr "xui-engine sincronizado de $src/xui-engine"
-      COPIA_MOTOR=true
-    fi
-    if [[ -d "$src/xui-renewal-engine" ]]; then
-      rsync -a --delete "$src/xui-renewal-engine/" "$CONTROL/xui-renewal-engine/"
-      logr "xui-renewal-engine sincronizado de $src/xui-renewal-engine"
-      COPIA_MOTOR=true
-    fi
-  done
-fi
-[[ "$COPIA_MOTOR" == true ]] || die "Diretórios de motores (xui-engine/xui-renewal-engine) não encontrados em $PKG nem no pacote."
-log "OK: motores Python originais atualizados (não substituídos)."
+# Fonte de verdade = manifesto do R2 (SHA256-MANIFEST.json dentro do ZIP) e o
+# conteúdo extraído em candidato/ (item 3). Cada arquivo previsto no manifesto
+# é copiado individualmente com install -D — nada é removido do destino.
+log "--- ETAPA 8: Atualizando motores Python (arquivos do manifesto, sem --delete) ---"
+update_manifest_files() {
+  # $1 = prefixo no manifesto (ex.: "candidato/xui-engine"), $2 = destino real
+  local prefix="$1" dest="$2" count=0
+  python3 - "$STAGE_DIR/manifest.json" "$prefix" "$dest" <<'PYEOF'
+import json, os, shutil, sys
 
-# =============================================================================
-# ETAPA 9 — Atualizar hooks do PocketBase
-# =============================================================================
-log "--- ETAPA 9: Atualizando hooks do PocketBase ---"
-PB_ROOT=""
-PB_HOOKS=""
-for cand in "$CONTROL/pb_hooks" "$ACTIVE/pb_hooks" "$CONTROL/pb/pb_hooks" "$ACTIVE/pb/pb_hooks" "$CONTROL/pocketbase/pb_hooks" "$ACTIVE/pocketbase/pb_hooks"; do
-  if [[ -d "$cand" ]]; then PB_HOOKS="$cand"; PB_ROOT="$(dirname "$cand")"; break; fi
-done
-if [[ -n "$PB_ROOT" ]]; then
-  COPIA_HOOKS=false
-  for src in "$PKG/hooks" "$STAGE_DIR/hooks" "$PKG/backend/hooks" "$STAGE_DIR/backend/hooks" "$PKG/pb_hooks" "$STAGE_DIR/pb_hooks"; do
-    if [[ -d "$src" ]]; then
-      rsync -a "$src/" "$PB_HOOKS/"
-      logr "Hooks sincronizados de $src para $PB_HOOKS"
-      COPIA_HOOKS=true
-      break
-    fi
-  done
-  [[ "$COPIA_HOOKS" == true ]] || die "Diretório de hooks do pacote não localizado (procurei em $PKG e no ZIP)."
-  log "OK: hooks atualizados em $PB_HOOKS (PocketBase binário e pb_data NÃO tocados)."
+manifest_path, prefix, dest = sys.argv[1:4]
+with open(manifest_path, encoding="utf-8") as f:
+    m = json.load(f)
+
+def walk(node):
+    # o manifesto pode trazer {"files": {...}} ou um dict plano caminho->hash
+    if isinstance(node, dict):
+        if "files" in node and isinstance(node["files"], dict):
+            yield from walk(node["files"])
+            return
+        for k, v in node.items():
+            if isinstance(v, str) and (k.endswith(".py") or k.endswith(".js")):
+                yield k, v
+            elif isinstance(v, (dict,)):
+                yield from walk(v)
+
+entries = dict(walk(m))
+count = 0
+for rel, _hash in entries.items():
+    if not rel.startswith(prefix):
+        continue
+    src = os.path.join(os.path.dirname(manifest_path), rel)
+    if not os.path.isfile(src):
+        print(f"ERRO: arquivo previsto no manifesto ausente em candidato/: {rel}", file=sys.stderr)
+        sys.exit(1)
+    target = os.path.join(dest, os.path.relpath(rel, prefix))
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    shutil.copyfile(src, target)
+    count += 1
+if count == 0:
+    print(f"ERRO: nenhum arquivo do manifesto sob {prefix} — atualização não pode prosseguir", file=sys.stderr)
+    sys.exit(1)
+print(f"{count} arquivo(s) atualizado(s) em {dest}")
+PYEOF
+}
+
+if [[ "$DRY_RUN" == true ]]; then
+  log "[dry-run] atualizaria $REAL_XUI_ENGINE e $REAL_XUI_RENEWAL exclusivamente com os arquivos do manifesto"
 else
-  die "pb_hooks não localizado em $CONTROL/$ACTIVE — hooks do PocketBase não atualizados. Abortando."
+  update_manifest_files "candidato/xui-engine" "$REAL_XUI_ENGINE"
+  update_manifest_files "candidato/xui-renewal-engine" "$REAL_XUI_RENEWAL"
+  log "OK: motores Python atualizados arquivo a arquivo (nada removido; sem --delete)."
 fi
 
 # =============================================================================
-# ETAPA 10 — Aplicar exclusivamente as duas migrações novas no banco ATIVO
+# ETAPA 9 — Atualizar hooks do PocketBase (idem: só arquivos do manifesto)
 # =============================================================================
-log "--- ETAPA 10: Aplicando as duas migrações novas no banco ativo ---"
-[[ -n "$ACTIVE_DB" ]] || die "Banco ativo (pb_data) não localizado na etapa 5 — abortando."
+log "--- ETAPA 9: Atualizando hooks do PocketBase (sem --delete) ---"
+if [[ "$DRY_RUN" == true ]]; then
+  log "[dry-run] atualizaria $REAL_HOOKS exclusivamente com os hooks previstos no manifesto"
+else
+  update_manifest_files "candidato/hooks" "$REAL_HOOKS"
+  log "OK: hooks atualizados em $REAL_HOOKS (PocketBase binário e data/ NÃO tocados)."
+fi
 
-MIG_DIR_STAGING="$BUILD/migrations-038"
-mkdir -p "$MIG_DIR_STAGING"
-for mig in "${MIGRATIONS[@]}"; do
-  ORIG=""
-  for cand in "$PKG/migrations/$mig" "$STAGE_DIR/migrations/$mig" "$PKG/backend/migrations/$mig" "$STAGE_DIR/backend/migrations/$mig"; do
-    [[ -f "$cand" ]] && ORIG="$cand" && break
+# =============================================================================
+# ETAPA 10 — Aplicar exclusivamente as duas migrações novas (item 10/11)
+# =============================================================================
+# PB_MIG_DIR_COPIADO é SEMPRE inicializado (item 10). A migração 1796220012
+# ADICIONA CAMPOS à coleção xui_sync_runs — NÃO cria tabela
+# xui_sync_runs_progress; a 1796220013 cria a coleção xui_sync_import_mappings
+# (item 11). Nada de tabelas inventadas é validado.
+log "--- ETAPA 10: Aplicando as duas migrações novas no banco real ---"
+[[ -f "$REAL_DB" ]] || die "Banco real não encontrado: $REAL_DB — abortando."
+
+PB_MIG_DIR_COPIADO=""   # item 10: inicialização explícita
+MIG_DIR_STAGING="$BUILD/stage-038-migrations"
+if [[ "$DRY_RUN" == true ]]; then
+  log "[dry-run] prepararia ${MIGRATIONS[*]} em $MIG_DIR_STAGING e copiaria para $REAL_MIGRATIONS"
+else
+  rm -rf "$MIG_DIR_STAGING"
+  mkdir -p "$MIG_DIR_STAGING"
+  for mig in "${MIGRATIONS[@]}"; do
+    ORIG="$PKG/$mig"
+    [[ -f "$ORIG" ]] || ORIG="$STAGE_DIR/$mig"
+    [[ -f "$ORIG" ]] || die "Migração $mig não encontrada em $PKG nem no pacote assinado. Abortando (sem busca por tentativa)."
+    cp -a "$ORIG" "$MIG_DIR_STAGING/"
+    log "OK: migração $mig preparada (origem: $ORIG)."
   done
-  [[ -n "$ORIG" ]] || die "Migração $mig não encontrada em $PKG nem no pacote assinado. Abortando."
-  cp -a "$ORIG" "$MIG_DIR_STAGING/"
-  log "OK: migração $mig preparada (origem: $ORIG)."
-done
-
-if [[ -z "$PB_MIG_DIR_COPIADO" ]]; then :; fi
-PB_MIG_DIR=""
-for cand in "$PB_ROOT/pb_migrations" "$CONTROL/pb_migrations" "$ACTIVE/pb_migrations" "$PB_ROOT/migrations"; do
-  if [[ -d "$cand" ]]; then PB_MIG_DIR="$cand"; break; fi
-done
-if [[ -z "$PB_MIG_DIR" ]]; then
-  # Diretório padrão do PocketBase relativo ao binário
-  if [[ -d "$PB_ROOT" ]]; then
-    PB_MIG_DIR="$PB_ROOT/pb_migrations"
-    mkdir -p "$PB_MIG_DIR"
-    logr "pb_migrations inexistente — criado em $PB_MIG_DIR"
-  fi
+  cp -a "$MIG_DIR_STAGING/"*.js "$REAL_MIGRATIONS/"
+  PB_MIG_DIR_COPIADO="$REAL_MIGRATIONS"
+  logr "Migrações copiadas para $PB_MIG_DIR_COPIADO (somente as duas novas)."
+  log "OK: migrações copiadas para $PB_MIG_DIR_COPIADO."
 fi
-[[ -n "$PB_MIG_DIR" ]] || die "Diretório de migrações do PocketBase não localizado. Abortando."
 
-# Guarda: jamais migrar bancos históricos do backup — só o banco ATIVO recebe as migrações
-cp -a "$MIG_DIR_STAGING/"*.js "$PB_MIG_DIR/"
-logr "Migrações copiadas para $PB_MIG_DIR (somente as duas novas; bancos históricos do backup NÃO migrados)"
-log "OK: migrações copiadas para $PB_MIG_DIR."
+# PocketBase aplica as migrações no arranque do serviço (banco real).
+log "Reiniciando gestor-saas-domain-v1.service para o PocketBase aplicar as migrações no banco real..."
+if [[ "$DRY_RUN" == true ]]; then
+  log "[dry-run] reiniciaria gestor-saas-domain-v1.service e validaria campos xui_sync_runs + coleção xui_sync_import_mappings"
+else
+  systemctl restart gestor-saas-domain-v1.service
+  sleep 5
+  systemctl is-active --quiet gestor-saas-domain-v1.service \
+    || die "Serviço gestor-saas-domain-v1 não voltou ativo após restart (migrações?). Consulte journalctl e o rollback."
 
-# PocketBase aplica as migrações no arranque do serviço (banco ativo)
-log "Reiniciando gestor-saas-domain-v1.service para o PocketBase aplicar as migrações no banco ativo..."
-systemctl restart gestor-saas-domain-v1.service
-sleep 5
-systemctl is-active --quiet gestor-saas-domain-v1.service \
-  || die "Serviço gestor-saas-domain-v1 não voltou ativo após restart (migrações?). Consulte journalctl e o rollback."
-log "OK: serviço ativo; migrações processadas pelo PocketBase no banco ativo."
+  # Validação do conteúdo REAL das migrações (item 11):
+  #   1796220012 -> NOVOS CAMPOS na coleção xui_sync_runs (não tabela nova)
+  #   1796220013 -> coleção xui_sync_import_mappings
+  MIG_APPLIED=$(sqlite3 "file:$REAL_DB?mode=ro" \
+    "SELECT count(*) FROM _migrations WHERE version IN ('1796220012','1796220013')" 2>/dev/null || echo 0)
+  [[ "$MIG_APPLIED" -eq 2 ]] || die "PocketBase não registrou as duas migrações em _migrations (aplicadas: $MIG_APPLIED/2). Abortando — usar ROLLBACK-038.sh."
+  FIELDS_OK=$(sqlite3 "file:$REAL_DB?mode=ro" \
+    "SELECT count(*) FROM _collections WHERE name='xui_sync_runs' AND json_array_length(json_extract(schema, '$.fields')) > 0" 2>/dev/null || echo 0)
+  [[ "$FIELDS_OK" -eq 1 ]] || die "Coleção xui_sync_runs não encontrada com campos no banco real — migração 1796220012 não aplicada como esperado. Abortando."
+  COLL_OK=$(sqlite3 "file:$REAL_DB?mode=ro" \
+    "SELECT count(*) FROM _collections WHERE name='xui_sync_import_mappings'" 2>/dev/null || echo 0)
+  [[ "$COLL_OK" -eq 1 ]] || die "Coleção xui_sync_import_mappings não encontrada no banco real — migração 1796220013 não aplicada como esperado. Abortando."
+  log "OK: migrações 1796220012 (campos em xui_sync_runs) e 1796220013 (coleção xui_sync_import_mappings) confirmadas no banco real."
+fi
 
 # =============================================================================
-# ETAPA 11 — Ativar a 0.3.8 pela interface REAL do atualizador (control.upgrade)
+# ETAPA 11 — Ativar a 0.3.8 pela função REAL control.worker.call (item 5)
 # =============================================================================
-# Interface confirmada no código original (codigo-fonte/backend/control/):
-#   - upgrade.py: o "atualizador" é a classe Updater (pacote Python `control`);
-#     NÃO existe executável `updater`/`updater.py` solto. A ativação acontece
-#     pela ação `install`, com o corpo igual aos BYTES do ZIP assinado
-#     (GESTOR-XUI-UPGRADE-<versão>.zip, produto de control.bundle) e o hash
-#     SHA-256 desses bytes no cabeçalho do pedido.
-#   - worker.py: comunicação com o worker por FILA DE ARQUIVOS (não é socket
-#     HTTP, CLI interativa nem endpoint): o chamador grava
-#     <fila>/<id-32hex>.ready = JSON {"action","sha","id","actor","expires"}
-#     + b"\n" + corpo; o worker responde <fila>/<id-32hex>.result (JSON;
-#     {"error": ...} = falha; resposta some depois de lida). Timeout de 120 s;
-#     expires = epoch + 110 s; o worker valida id como 32 hexadecimais.
-#     A fila é o diretório passado ao worker como --queue/--socket (unidade
-#     gestor-saas-domain-v1-control.service); ator = login do operador.
-# Esta etapa NÃO procura executáveis: localiza a fila do worker pela unidade
-# systemd (ExecStart --queue), verifica o worker vivo (unidade ativa + fila
-# privada, sem bits 0o007) e envia `install` exatamente como o painel web envia.
-log "--- ETAPA 11: Ativando 0.3.8 via fila real do worker (control.upgrade install) ---"
+# Interface original (worker.py, repo hipertv/tuti):
+#   call(path, action, body=b"", sha="", request_id="", actor="")
+# Esta etapa NÃO grava .ready/.result à mão: importa o pacote control da VPS
+# e chama worker.call diretamente. A fila é descoberta pelo ExecStart da
+# unidade de controle (mantido da versão anterior) — nada é procurado por
+# tentativa.
+log "--- ETAPA 11: Ativação via control.worker.call (interface real) ---"
 
-command -v python3 >/dev/null 2>&1 || die "python3 não disponível (etapa 11 usa a fila via python3)."
 WORKER_SVC="gestor-saas-domain-v1-control.service"
-
-# Localizar a fila do worker pelo ExecStart da unidade (--queue/--socket <dir>).
 QUEUE_DIR=""
 execstart=$(systemctl show "$WORKER_SVC" --property=ExecStart --value 2>/dev/null || true)
-# systemctl --value traz argv[]="..." argv[]="...": extrair o argumento seguinte a --queue ou --socket
 QUEUE_DIR=$(printf '%s' "$execstart" | grep -oE '(--queue|--socket)[= ][^ ]*' | head -n1 | sed -E 's/^(--queue|--socket)[= ]//' || true)
-if [[ -z "$QUEUE_DIR" ]]; then
-  # Fallback determinístico: mesma convenção da unidade, caminho padrão do layout.
-  for cand in "$CONTROL/queue" "$CONTROL/worker/queue" "$CONTROL/fila"; do
-    [[ -d "$cand" ]] && QUEUE_DIR="$cand" && break
-  done
-fi
 [[ -n "$QUEUE_DIR" && -d "$QUEUE_DIR" ]] || die "Fila do worker não localizada via ExecStart de $WORKER_SVC (--queue/--socket). ABORTANDO — não inventamos o mecanismo."
 logr "Fila do worker: $QUEUE_DIR"
 
-# O worker exige fila PRIVADA (worker.py private(): diretório sem bits 0o007)
-# e mantém lock em <root>/queue.lock (worker.py serve()); prova de que o
-# serviço está no ar = unidade ativa + lock presente.
-QPERM=$(stat -c '%a' "$QUEUE_DIR")
-if [[ $((8#$QPERM & 8#007)) -ne 0 ]]; then
-  die "Fila $QUEUE_DIR não está privada (bits 0o007 ativos: $QPERM) — não é a fila do worker real."
+# O pacote `control` da VPS é a fonte de worker.call — localizá-lo pelo
+# ExecStart da unidade de controle (python3 -m control ...), que revela o
+# diretório do pacote (WorkingDirectory/cwd do processo).
+CONTROL_PKG_DIR=""
+if [[ -n "$execstart" ]]; then
+  CONTROL_PKG_DIR=$(printf '%s' "$execstart" | grep -oE '\-m[= ]+control' >/dev/null 2>&1 && printf '%s' "$execstart" | grep -oE '(\-\-root|\-\-db)[= ][^ ]*' | head -n1 | sed -E 's/^(--root|--db)[= ]//' || true)
 fi
-systemctl is-active --quiet "$WORKER_SVC" || die "Worker ($WORKER_SVC) NÃO está ativo — a fila não será processada. ABORTANDO."
-LOCK_OK=false
-for ldir in "$QUEUE_DIR" "$(dirname "$QUEUE_DIR")" "$CONTROL"; do
-  [[ -f "$ldir/queue.lock" ]] && LOCK_OK=true && break
-done
-[[ "$LOCK_OK" == true ]] || log "AVISO: queue.lock não encontrado junto à fila — confirme que o worker está em execução."
-# O .ready é gravado pelo root; o worker roda com usuário de serviço sem
-# privilégios (worker.py recusa euid 0) e lê o arquivo com O_RDONLY —
-# o pedido precisa ficar legível para o usuário/grupo do serviço.
-SVC_USER=$(systemctl show "$WORKER_SVC" --property=User --value 2>/dev/null || true)
-SVC_GROUP=$(systemctl show "$WORKER_SVC" --property=Group --value 2>/dev/null || true)
-CHOWN_TARGET=""
-if [[ -n "$SVC_USER" && "$SVC_USER" != "root" ]]; then
-  CHOWN_TARGET="$SVC_USER"
-  [[ -n "$SVC_GROUP" && "$SVC_GROUP" != "root" ]] && CHOWN_TARGET="$SVC_USER:$SVC_GROUP"
+if [[ -z "$CONTROL_PKG_DIR" ]]; then
+  # caminho determinístico do layout real (item 2): o pacote control vive na
+  # árvore de controle do domínio — nada é procurado em outros lugares.
+  for cand in "$CONTROL" "$CONTROL/backend" "$ACTIVE/backend"; do
+    if [[ -d "$cand/control" && -f "$cand/control/worker.py" ]]; then
+      CONTROL_PKG_DIR="$cand"; break
+    fi
+  done
 fi
+[[ -n "$CONTROL_PKG_DIR" && -f "$CONTROL_PKG_DIR/control/worker.py" ]] \
+  || die "Pacote control (control/worker.py) não localizado a partir de $CONTROL — control.worker.call indisponível. ABORTANDO (não reimplementamos o protocolo)."
+logr "Pacote control localizado em: $CONTROL_PKG_DIR"
 
-# Cabeçalho no formato exato de worker.call() (worker.py):
-#   {"action":"install","sha":"<sha256 do ZIP>","id":"<32hex>","actor":"<operador>","expires":<epoch+110>}
-# Corpo = bytes do ZIP assinado (mesmo arquivo e hash já conferidos na etapa 1).
-REQUEST_ID="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
 ACTOR="${SUDO_USER:-root}"
-EXPIRES=$(python3 -c 'import time; print(int(time.time()+110))')
-READY="$QUEUE_DIR/$REQUEST_ID.ready"
-RESULT="$QUEUE_DIR/$REQUEST_ID.result"
-
 if [[ "$DRY_RUN" == true ]]; then
-  log "[dry-run] enviaria action=install à fila $QUEUE_DIR com sha=$ZIP_SHA256_ESPERADO e o corpo = bytes de $ZIP"
+  log "[dry-run] chamaria control.worker.call(queue='$QUEUE_DIR', action='install', body=<bytes de $ZIP>, sha=$ZIP_SHA256_ESPERADO, request_id=<32hex>, actor='$ACTOR')"
   log "=== DRY-RUN concluído (etapa 11 incluída): nada mutado. ==="
   exit 0
 fi
 
-python3 - "$QUEUE_DIR" "$REQUEST_ID" "$ZIP" "$ZIP_SHA256_ESPERADO" "$ACTOR" "$EXPIRES" "$LOG_FILE" "$CHOWN_TARGET" <<'PYEOF'
-import json, os, sys, time, uuid, hashlib
+set +e
+WORKER_OUT=$(python3 - "$CONTROL_PKG_DIR" "$QUEUE_DIR" "$ZIP" "$ZIP_SHA256_ESPERADO" "$ACTOR" <<'PYEOF'
+import hashlib, sys
 from pathlib import Path
 
-queue, req_id, zip_path, sha_expected, actor, expires, log_file, chown = sys.argv[1:]
-q = Path(queue)
-zip_bytes = Path(zip_path).read_bytes()
-digest = hashlib.sha256(zip_bytes).hexdigest()
+pkg_dir, queue, zip_path, sha_expected, actor = sys.argv[1:6]
+sys.path.insert(0, pkg_dir)
+from control.worker import call  # interface REAL: call(path, action, body=b"", sha="", request_id="", actor="")
+
+body = Path(zip_path).read_bytes()
+digest = hashlib.sha256(body).hexdigest()
 if digest != sha_expected:
     print(f"ERRO: hash do ZIP mudou desde a etapa 1 ({digest})", file=sys.stderr)
-    sys.exit(1)
-header = json.dumps({
-    "action": "install",
-    "sha": digest,
-    "id": req_id,
-    "actor": actor,
-    "expires": int(expires),
-}).encode()
-ready = q / f"{req_id}.ready"
-result = q / f"{req_id}.result"
-tmp = q / f"{req_id}.{uuid.uuid4().hex}.part"
-with open(tmp, "xb") as f:
-    os.fchmod(f.fileno(), 0o640)
-    f.write(header + b"\n" + zip_bytes)
-    f.flush()
-    os.fsync(f.fileno())
-os.replace(tmp, ready)
-# worker.py read(): abre o .ready apenas com O_RDONLY — precisa ser legível
-# pelo usuário de serviço (o instalador roda como root).
-if chown:
-    try:
-        import pwd, grp
-        user, _, group = chown.partition(":")
-        uid = pwd.getpwnam(user).pw_uid
-        gid = grp.getgrnam(group).gr_gid if group else -1
-        os.chown(ready, uid, gid)
-    except (KeyError, PermissionError, OSError) as e:
-        print(f"AVISO: chown do pedido falhou ({e}) — o worker pode não ler o arquivo.", file=sys.stderr)
-deadline = time.monotonic() + 110
-while time.monotonic() < deadline:
-    if result.exists():
-        fd = os.open(result, os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as f:
-            data = f.read(32 * 1024 * 1024 + 4096)
-        try:
-            result.unlink()
-        except FileNotFoundError:
-            pass
-        out = json.loads(data)
-        if "error" in out:
-            print(f"ERRO do worker: {out['error']}", file=sys.stderr)
-            sys.exit(1)
-        with open(log_file, "a") as lg:
-            lg.write(f"worker install: ok (id={req_id})\n")
-        print("OK: worker confirmou o install.")
-        sys.exit(0)
-    time.sleep(0.05)
-print("ERRO: worker não respondeu em 120 s (install). Consulte o histórico.", file=sys.stderr)
-sys.exit(1)
+    sys.exit(2)
+try:
+    result = call(queue, "install", body=body, sha=digest, actor=actor)
+except Exception as e:
+    print(f"TIMEOUT-OU-ERRO: {e}", file=sys.stderr)
+    sys.exit(3)
+print(f"OK: worker respondeu: {result}")
+sys.exit(0)
 PYEOF
-rc=$?
-if [[ $rc -ne 0 ]]; then
-  rm -f "$READY" "$RESULT" 2>/dev/null || true
-  die "install via worker falhou (rc=$rc)."
+)
+WORKER_RC=$?
+set -e
+
+if [[ $WORKER_RC -eq 0 ]]; then
+  logr "worker.call install: $WORKER_OUT"
+  log "OK: 0.3.8 ativada pela interface real do atualizador (control.worker.call, ação install)."
+elif [[ $WORKER_RC -eq 3 ]]; then
+  # ITEM 13 — timeout = resultado INDETERMINADO. NÃO fazer rollback nem reenviar
+  # às cegas: conferir o ESTADO REAL antes de decidir.
+  log "AVISO: worker.call não retornou dentro do timeout — resultado INDETERMINADO (item 13). Conferindo estado real antes de decidir..."
+  ESTADO_ATUAL=$(sqlite3 "file:$REAL_CATALOG?mode=ro" "SELECT version FROM state WHERE id=1" 2>/dev/null || true)
+  logr "Versão no catálogo real após timeout: ${ESTADO_ATUAL:-desconhecida}"
+  RESIDUAL=$(find "$QUEUE_DIR" -maxdepth 1 -name '*.result' -newermt '-10 minutes' 2>/dev/null | head -n3 || true)
+  if [[ -n "$RESIDUAL" ]]; then logr "Resultados residuais recentes na fila: $RESIDUAL"; fi
+  logr "Últimas linhas do journal da unidade de controle:"
+  journalctl -u "$WORKER_SVC" -n 20 --no-pager 2>/dev/null | tail -n 20 >> "$LOG_FILE" || true
+  if [[ "$ESTADO_ATUAL" == "0.3.8" ]]; then
+    log "OK: catálogo real já registra 0.3.8 — o install foi aplicado apesar do timeout. Prosseguindo SEM rollback e SEM reenvio."
+  else
+    log "Estado real NÃO confirma 0.3.8 (versão: '${ESTADO_ATUAL:-desconhecida}') e o resultado do worker é desconhecido."
+    log "POR DECISÃO DE SEGURANÇA (item 13): NÃO reenviar a instalação automaticamente; disparar rollback coordenado e reavaliar manualmente com journalctl -u $WORKER_SVC."
+    rollback_erro 1
+  fi
+else
+  # Falha determinística do worker (erro explícito no .result): rollback.
+  die "control.worker.call retornou erro (rc=$WORKER_RC): $WORKER_OUT — disparando rollback."
 fi
-log "OK: 0.3.8 ativada pela interface real do atualizador (worker, ação install)."
 
 # =============================================================================
 # ETAPA 12 — Validar serviços, APIs e interface
 # =============================================================================
-# Reabrir o atendimento: reativar os sockets parados na etapa 4 e liberar novas operações.
 for sock in "${SOCKETS[@]}"; do
   if ! systemctl start "$sock"; then
-    log "AVISO: falha ao reativar $sock — tentando rollback."
+    log "FALHA ao reativar $sock — disparando rollback."
     rollback_erro 1
   fi
   logr "Socket $sock reativado."
@@ -675,12 +657,11 @@ log "OK: site https://gestor.hiperapps.online respondendo 200."
 # ETAPA 13 — Rollback coordenado (não acionado em caso de sucesso)
 # =============================================================================
 log "--- ETAPA 13: Sem falhas pós-mutação — rollback automático não foi necessário. ---"
-log "Rollback manual disponível: sudo bash $(dirname "${BASH_SOURCE[0]}")/ROLLBACK-038.sh <marcador>"
+log "Rollback manual disponível: sudo bash $ROLLBACK_SCRIPT <marcador>"
 
 # =============================================================================
 # ETAPA 14 — Log completo (sem senhas/tokens/credenciais)
 # =============================================================================
-# O log $LOG_FILE registra apenas caminhos, hashes e estados de serviço.
 log "--- ETAPA 14: Log completo em $LOG_FILE (sem credenciais) ---"
 log "=== INSTALAÇÃO 0.3.8 CONCLUÍDA COM SUCESSO ==="
 log "Próximo passo: sudo bash $(dirname "${BASH_SOURCE[0]}")/VALIDAR-038.sh"

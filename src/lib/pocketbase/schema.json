@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T23:14:09.922Z",
+  "generatedAt": "2026-12-06T23:15:17.305Z",
   "collections": [
     {
       "name": "users",
@@ -29,19 +29,14 @@
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate"
-          ]
+          "autodateTriggers": ["onCreate"]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate",
-            "onUpdate"
-          ]
+          "autodateTriggers": ["onCreate", "onUpdate"]
         },
         {
           "name": "whatsapp",
@@ -131,19 +126,14 @@
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate"
-          ]
+          "autodateTriggers": ["onCreate"]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate",
-            "onUpdate"
-          ]
+          "autodateTriggers": ["onCreate", "onUpdate"]
         },
         {
           "name": "document",
@@ -221,23 +211,14 @@
           "type": "select",
           "required": false,
           "system": false,
-          "selectValues": [
-            "online",
-            "offline",
-            "checking",
-            "unknown"
-          ]
+          "selectValues": ["online", "offline", "checking", "unknown"]
         },
         {
           "name": "commercial_status",
           "type": "select",
           "required": false,
           "system": false,
-          "selectValues": [
-            "active",
-            "inactive",
-            "hidden"
-          ]
+          "selectValues": ["active", "inactive", "hidden"]
         },
         {
           "name": "enabled",
@@ -310,24 +291,17 @@
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate"
-          ]
+          "autodateTriggers": ["onCreate"]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate",
-            "onUpdate"
-          ]
+          "autodateTriggers": ["onCreate", "onUpdate"]
         }
       ],
-      "indexes": [
-        "CREATE INDEX `idx_xui_servers_tenant` ON `xui_servers` (`tenant_id`)"
-      ]
+      "indexes": ["CREATE INDEX `idx_xui_servers_tenant` ON `xui_servers` (`tenant_id`)"]
     },
     {
       "name": "plans",
@@ -381,24 +355,14 @@
           "type": "select",
           "required": false,
           "system": false,
-          "selectValues": [
-            "default",
-            "trial",
-            "monthly"
-          ]
+          "selectValues": ["default", "trial", "monthly"]
         },
         {
           "name": "connections",
           "type": "select",
           "required": false,
           "system": false,
-          "selectValues": [
-            "1",
-            "2",
-            "3",
-            "4",
-            "5"
-          ]
+          "selectValues": ["1", "2", "3", "4", "5"]
         },
         {
           "name": "active",
@@ -424,24 +388,17 @@
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate"
-          ]
+          "autodateTriggers": ["onCreate"]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate",
-            "onUpdate"
-          ]
+          "autodateTriggers": ["onCreate", "onUpdate"]
         }
       ],
-      "indexes": [
-        "CREATE INDEX `idx_plans_tenant` ON `plans` (`tenant_id`)"
-      ]
+      "indexes": ["CREATE INDEX `idx_plans_tenant` ON `plans` (`tenant_id`)"]
     },
     {
       "name": "credit_packages",
@@ -495,24 +452,17 @@
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate"
-          ]
+          "autodateTriggers": ["onCreate"]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate",
-            "onUpdate"
-          ]
+          "autodateTriggers": ["onCreate", "onUpdate"]
         }
       ],
-      "indexes": [
-        "CREATE INDEX `idx_credit_packages_tenant` ON `credit_packages` (`tenant_id`)"
-      ]
+      "indexes": ["CREATE INDEX `idx_credit_packages_tenant` ON `credit_packages` (`tenant_id`)"]
     },
     {
       "name": "clients",
@@ -578,12 +528,7 @@
           "type": "select",
           "required": false,
           "system": false,
-          "selectValues": [
-            "active",
-            "expired",
-            "suspended",
-            "trial"
-          ]
+          "selectValues": ["active", "expired", "suspended", "trial"]
         },
         {
           "name": "is_trial",
@@ -642,19 +587,14 @@
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate"
-          ]
+          "autodateTriggers": ["onCreate"]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate",
-            "onUpdate"
-          ]
+          "autodateTriggers": ["onCreate", "onUpdate"]
         }
       ],
       "indexes": [
@@ -736,19 +676,14 @@
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate"
-          ]
+          "autodateTriggers": ["onCreate"]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate",
-            "onUpdate"
-          ]
+          "autodateTriggers": ["onCreate", "onUpdate"]
         }
       ],
       "indexes": [
@@ -815,19 +750,14 @@
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate"
-          ]
+          "autodateTriggers": ["onCreate"]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate",
-            "onUpdate"
-          ]
+          "autodateTriggers": ["onCreate", "onUpdate"]
         }
       ],
       "indexes": [
@@ -869,35 +799,24 @@
           "type": "select",
           "required": false,
           "system": false,
-          "selectValues": [
-            "info",
-            "warning",
-            "success"
-          ]
+          "selectValues": ["info", "warning", "success"]
         },
         {
           "name": "created",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate"
-          ]
+          "autodateTriggers": ["onCreate"]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate",
-            "onUpdate"
-          ]
+          "autodateTriggers": ["onCreate", "onUpdate"]
         }
       ],
-      "indexes": [
-        "CREATE INDEX `idx_notices_tenant` ON `notices` (`tenant_id`)"
-      ]
+      "indexes": ["CREATE INDEX `idx_notices_tenant` ON `notices` (`tenant_id`)"]
     },
     {
       "name": "role_permissions",
@@ -921,12 +840,7 @@
           "type": "select",
           "required": true,
           "system": false,
-          "selectValues": [
-            "admin",
-            "reseller",
-            "support",
-            "superadmin"
-          ]
+          "selectValues": ["admin", "reseller", "support", "superadmin"]
         },
         {
           "name": "permissions",
@@ -939,19 +853,14 @@
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate"
-          ]
+          "autodateTriggers": ["onCreate"]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate",
-            "onUpdate"
-          ]
+          "autodateTriggers": ["onCreate", "onUpdate"]
         }
       ],
       "indexes": [
@@ -992,12 +901,7 @@
           "type": "select",
           "required": false,
           "system": false,
-          "selectValues": [
-            "pending",
-            "paid",
-            "overdue",
-            "canceled"
-          ]
+          "selectValues": ["pending", "paid", "overdue", "canceled"]
         },
         {
           "name": "due_date",
@@ -1022,19 +926,14 @@
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate"
-          ]
+          "autodateTriggers": ["onCreate"]
         },
         {
           "name": "updated",
           "type": "autodate",
           "required": false,
           "system": false,
-          "autodateTriggers": [
-            "onCreate",
-            "onUpdate"
-          ]
+          "autodateTriggers": ["onCreate", "onUpdate"]
         },
         {
           "name": "client_id",
