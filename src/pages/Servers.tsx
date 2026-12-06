@@ -1,10 +1,11 @@
-// Servidores XUI: cadastro, teste de conexão real (hook /backend/v1/xui/servers/:id/test), sincronização.
-import { useEffect, useState } from 'react'
+// Servidores XUI: cadastro com TODOS os campos WebStream, teste de conexão real,
+// sincronização e importação de clientes/revendedores/planos com progresso real
+// (importação em lotes via hook /backend/v1/xui/servers/:id/import-clients).
+import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
+import { Progress } from '@/components/ui/progress'
 import {
   Dialog,
   DialogContent,
@@ -24,36 +25,51 @@ import {
 import { useToast } from '@/hooks/use-toast'
 import { getErrorMessage } from '@/lib/pocketbase/errors'
 import {
-  createServer,
   deleteServer,
+  generateTrial,
+  importClientsBatch,
+  importPlans,
+  importResellers,
   listServers,
+  syncServer,
   testServerConnection,
-  updateServer,
 } from '@/lib/gestor/api'
-import { useSession } from '@/lib/gestor/session'
 import { formatDateTime } from '@/lib/gestor/format'
-import type { NewServer, Server } from '@/lib/gestor/types'
-import { Pencil, Plus, PlugZap, RefreshCw, Trash2 } from 'lucide-react'
+import type { Server } from '@/lib/gestor/types'
+import ServerFormDialog from '@/components/gestor/ServerFormDialog'
+import {
+  Pencil,
+  PlugZap,
+  Plus,
+  RefreshCw,
+  Trash2,
+  UserPlus,
+  Users,
+  Tags,
+  FlaskConical,
+} from 'lucide-react'
 
-const emptyForm = {
-  name: '',
-  api_url: '',
-  master_username: '',
-  master_password: '',
-  display_order: 0,
+const BATCH_LIMIT = 25
+
+interface ImportState {
+  serverId: string
+  label: string
+  done: number
+  total: number
 }
 
 const Servers = () => {
-  const { user } = useSession()
   const { toast } = useToast()
   const [rows, setRows] = useState<Server[]>([])
   const [loading, setLoading] = useState(true)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [editing, setEditing] = useState<Server | null>(null)
-  const [form, setForm] = useState(emptyForm)
-  const [busy, setBusy] = useState(false)
   const [testingId, setTestingId] = useState<string | null>(null)
+  const [syncingId, setSyncingId] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<Server | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [importing, setImporting] = useState<ImportState | null>(null)
+  const cancelRef = useRef(false)
 
   const load = async () => {
     setLoading(true)
@@ -73,61 +89,6 @@ const Servers = () => {
   useEffect(() => {
     load()
   }, [])
-
-  const openCreate = () => {
-    setEditing(null)
-    setForm(emptyForm)
-    setDialogOpen(true)
-  }
-
-  const openEdit = (s: Server) => {
-    setEditing(s)
-    setForm({
-      name: s.name,
-      api_url: s.api_url,
-      master_username: s.master_username,
-      master_password: '',
-      display_order: s.display_order || 0,
-    })
-    setDialogOpen(true)
-  }
-
-  const save = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setBusy(true)
-    try {
-      if (editing) {
-        const payload: Partial<NewServer> = {
-          name: form.name,
-          api_url: form.api_url,
-          master_username: form.master_username,
-          display_order: Number(form.display_order) || 0,
-        }
-        if (form.master_password) payload.master_password = form.master_password
-        await updateServer(editing.id, payload)
-      } else {
-        await createServer({
-          name: form.name,
-          api_url: form.api_url,
-          master_username: form.master_username,
-          master_password: form.master_password,
-          display_order: Number(form.display_order) || 0,
-          tenant_id: user?.tenant_id || '',
-        })
-      }
-      toast({ title: editing ? 'Servidor atualizado' : 'Servidor cadastrado' })
-      setDialogOpen(false)
-      await load()
-    } catch (err) {
-      toast({
-        title: 'Erro ao salvar servidor',
-        description: getErrorMessage(err),
-        variant: 'destructive',
-      })
-    } finally {
-      setBusy(false)
-    }
-  }
 
   const test = async (s: Server) => {
     setTestingId(s.id)
@@ -154,6 +115,116 @@ const Servers = () => {
     }
   }
 
+  const sync = async (s: Server) => {
+    setSyncingId(s.id)
+    try {
+      const res = await syncServer(s.id)
+      if (res.success) {
+        toast({ title: `Sincronizado: ${s.name}`, description: res.message })
+      } else {
+        toast({ title: `Falha: ${s.name}`, description: res.message, variant: 'destructive' })
+      }
+      await load()
+    } catch (err) {
+      toast({
+        title: 'Erro na sincronização',
+        description: getErrorMessage(err),
+        variant: 'destructive',
+      })
+    } finally {
+      setSyncingId(null)
+    }
+  }
+
+  /** Importação REAL em lotes: repete até hasMore=false; progresso = itens gravados. */
+  const importClients = async (s: Server) => {
+    setImporting({ serverId: s.id, label: 'Importando clientes', done: 0, total: 0 })
+    cancelRef.current = false
+    let offset = 0
+    let created = 0
+    let updated = 0
+    let total = 0
+    let firstError = ''
+    try {
+      // Limite de segurança: 10000 lotes é muito mais que qualquer painel real.
+      const maxBatches = 10000
+      for (let batchIndex = 0; batchIndex < maxBatches; batchIndex++) {
+        if (cancelRef.current) break
+        const batch = await importClientsBatch(s.id, offset, BATCH_LIMIT, '')
+        if (!batch.success && batch.code !== 'AWAITING_CREDENTIAL') {
+          firstError = batch.message
+          break
+        }
+        if (!batch.success) {
+          firstError = batch.message
+          break
+        }
+        total = batch.data?.total ?? total
+        created += batch.data?.created ?? 0
+        updated += batch.data?.updated ?? 0
+        offset = batch.data?.nextOffset ?? offset + BATCH_LIMIT
+        setImporting({
+          serverId: s.id,
+          label: 'Importando clientes',
+          done: Math.min(offset, total || offset),
+          total,
+        })
+        if (!batch.data?.hasMore) break
+      }
+      if (firstError) {
+        toast({
+          title: `Importação interrompida: ${s.name}`,
+          description: firstError,
+          variant: 'destructive',
+        })
+      } else if (cancelRef.current) {
+        toast({
+          title: 'Importação cancelada',
+          description: `${created} criado(s), ${updated} atualizado(s) até o cancelamento.`,
+        })
+      } else {
+        toast({
+          title: `Clientes importados: ${s.name}`,
+          description: `${created} criado(s), ${updated} atualizado(s) de ${total} no painel.`,
+        })
+      }
+      await load()
+    } catch (err) {
+      toast({
+        title: 'Erro na importação de clientes',
+        description: getErrorMessage(err),
+        variant: 'destructive',
+      })
+    } finally {
+      setImporting(null)
+    }
+  }
+
+  const runSimple = async (
+    s: Server,
+    label: string,
+    fn: (id: string) => Promise<{ success: boolean; message: string }>,
+  ) => {
+    setSyncingId(s.id)
+    try {
+      const res = await fn(s.id)
+      if (res.success) {
+        toast({ title: `${label}: ${s.name}`, description: res.message })
+      } else {
+        toast({ title: `Falha: ${s.name}`, description: res.message, variant: 'destructive' })
+      }
+      await load()
+    } catch (err) {
+      toast({
+        title: `Erro em ${label.toLowerCase()}`,
+        description: getErrorMessage(err),
+        variant: 'destructive',
+      })
+    } finally {
+      setSyncingId(null)
+    }
+  }
+
   const remove = async () => {
     if (!deleting) return
     setBusy(true)
@@ -169,19 +240,48 @@ const Servers = () => {
     }
   }
 
+  const busyRow = (s: Server) =>
+    testingId === s.id || syncingId === s.id || importing?.serverId === s.id
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-2xl font-bold">Servidores XUI</h2>
           <p className="text-sm text-muted-foreground">
-            Cadastre os painéis 3X-UI/XUI. O teste de conexão chama o login real da API do painel.
+            Cadastre os painéis 3X-UI/WebStream com todos os campos do schema. Teste de conexão,
+            sincronização e importações reais.
           </p>
         </div>
-        <Button onClick={openCreate}>
+        <Button
+          onClick={() => {
+            setEditing(null)
+            setDialogOpen(true)
+          }}
+        >
           <Plus className="h-4 w-4 mr-2" aria-hidden /> Novo servidor
         </Button>
       </div>
+
+      {importing && (
+        <Card>
+          <CardContent className="py-4 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+              <span className="font-medium">
+                {importing.label}
+                {importing.total > 0 ? ` — ${importing.done} de ${importing.total}` : '…'}
+              </span>
+              <Button size="sm" variant="ghost" onClick={() => (cancelRef.current = true)}>
+                Cancelar importação
+              </Button>
+            </div>
+            <Progress value={importing.total > 0 ? (importing.done / importing.total) * 100 : 10} />
+            <p className="text-xs text-muted-foreground">
+              Progresso real: cada passo grava um lote de até {BATCH_LIMIT} clientes no banco.
+            </p>
+          </CardContent>
+        </Card>
+      )}
 
       <Card>
         <CardContent className="p-0">
@@ -189,31 +289,47 @@ const Servers = () => {
             <TableHeader>
               <TableRow>
                 <TableHead>Nome</TableHead>
-                <TableHead>URL</TableHead>
+                <TableHead>URL / Tipo</TableHead>
+                <TableHead>Credencial</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead>Último teste</TableHead>
+                <TableHead>Última sync</TableHead>
                 <TableHead className="text-right">Ações</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {loading && (
                 <TableRow>
-                  <TableCell colSpan={5} className="text-center text-muted-foreground py-8">
+                  <TableCell colSpan={6} className="text-center text-muted-foreground py-8">
                     Carregando…
                   </TableCell>
                 </TableRow>
               )}
               {!loading && rows.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={5} className="text-center text-muted-foreground py-8">
+                  <TableCell colSpan={6} className="text-center text-muted-foreground py-8">
                     Nenhum servidor cadastrado.
                   </TableCell>
                 </TableRow>
               )}
               {rows.map((s) => (
                 <TableRow key={s.id} className="motion-safe:animate-fade-in">
-                  <TableCell className="font-medium">{s.name}</TableCell>
-                  <TableCell className="max-w-64 truncate">{s.api_url}</TableCell>
+                  <TableCell className="font-medium">
+                    {s.name}
+                    {!s.enabled && (
+                      <Badge variant="outline" className="ml-2">
+                        desabilitado
+                      </Badge>
+                    )}
+                  </TableCell>
+                  <TableCell className="max-w-56">
+                    <div className="truncate">{s.api_url}</div>
+                    <div className="text-xs text-muted-foreground">{s.api_type || '—'}</div>
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant={s.api_key_set || s.master_password_set ? 'default' : 'outline'}>
+                      {s.api_key_set ? 'API key' : s.master_password_set ? 'master' : 'aguardando'}
+                    </Badge>
+                  </TableCell>
                   <TableCell>
                     <Badge
                       variant={
@@ -224,17 +340,17 @@ const Servers = () => {
                             : 'outline'
                       }
                     >
-                      {s.status}
+                      {s.status === 'online' ? 'online' : s.status === 'offline' ? 'offline' : '—'}
                     </Badge>
                   </TableCell>
-                  <TableCell>{s.last_check_at ? formatDateTime(s.last_check_at) : '—'}</TableCell>
+                  <TableCell>{s.last_sync_at ? formatDateTime(s.last_sync_at) : '—'}</TableCell>
                   <TableCell className="text-right">
-                    <div className="flex justify-end gap-1">
+                    <div className="flex flex-wrap justify-end gap-1">
                       <Button
                         size="sm"
                         variant="outline"
                         onClick={() => test(s)}
-                        disabled={testingId === s.id}
+                        disabled={busyRow(s)}
                         aria-label={`Testar conexão de ${s.name}`}
                       >
                         <PlugZap
@@ -245,7 +361,58 @@ const Servers = () => {
                       <Button
                         size="sm"
                         variant="outline"
-                        onClick={() => openEdit(s)}
+                        onClick={() => sync(s)}
+                        disabled={busyRow(s)}
+                        aria-label={`Sincronizar ${s.name}`}
+                      >
+                        <RefreshCw
+                          className={'h-4 w-4' + (syncingId === s.id ? ' animate-spin' : '')}
+                          aria-hidden
+                        />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => importClients(s)}
+                        disabled={busyRow(s)}
+                        aria-label={`Importar clientes de ${s.name}`}
+                      >
+                        <Users className="h-4 w-4" aria-hidden />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => runSimple(s, 'Importando revendedores', importResellers)}
+                        disabled={busyRow(s)}
+                        aria-label={`Importar revendedores de ${s.name}`}
+                      >
+                        <UserPlus className="h-4 w-4" aria-hidden />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => runSimple(s, 'Importando planos', importPlans)}
+                        disabled={busyRow(s)}
+                        aria-label={`Importar planos de ${s.name}`}
+                      >
+                        <Tags className="h-4 w-4" aria-hidden />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => runSimple(s, 'Gerando teste rápido', generateTrial)}
+                        disabled={busyRow(s)}
+                        aria-label={`Gerar teste rápido em ${s.name}`}
+                      >
+                        <FlaskConical className="h-4 w-4" aria-hidden />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          setEditing(s)
+                          setDialogOpen(true)
+                        }}
                         aria-label={`Editar ${s.name}`}
                       >
                         <Pencil className="h-4 w-4" aria-hidden />
@@ -267,80 +434,12 @@ const Servers = () => {
         </CardContent>
       </Card>
 
-      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{editing ? 'Editar servidor' : 'Novo servidor XUI'}</DialogTitle>
-            <DialogDescription>
-              Credenciais ficam apenas no backend (nunca expostas na resposta da API).
-            </DialogDescription>
-          </DialogHeader>
-          <form onSubmit={save} className="space-y-4">
-            <div className="space-y-2">
-              <Label htmlFor="s-name">Nome</Label>
-              <Input
-                id="s-name"
-                required
-                autoComplete="off"
-                value={form.name}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="s-url">URL da API (ex.: https://servidor.exemplo.com.br)</Label>
-              <Input
-                id="s-url"
-                type="url"
-                required
-                autoComplete="url"
-                value={form.api_url}
-                onChange={(e) => setForm({ ...form, api_url: e.target.value })}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="s-user">Usuário master do painel</Label>
-              <Input
-                id="s-user"
-                required
-                autoComplete="off"
-                value={form.master_username}
-                onChange={(e) => setForm({ ...form, master_username: e.target.value })}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="s-pass">
-                {editing ? 'Nova senha master (opcional)' : 'Senha master do painel'}
-              </Label>
-              <Input
-                id="s-pass"
-                type="password"
-                autoComplete="new-password"
-                required={!editing}
-                value={form.master_password}
-                onChange={(e) => setForm({ ...form, master_password: e.target.value })}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="s-order">Ordem de exibição</Label>
-              <Input
-                id="s-order"
-                type="number"
-                inputMode="numeric"
-                value={form.display_order}
-                onChange={(e) => setForm({ ...form, display_order: Number(e.target.value) })}
-              />
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="ghost" onClick={() => setDialogOpen(false)}>
-                Cancelar
-              </Button>
-              <Button type="submit" disabled={busy}>
-                {busy ? 'Salvando…' : 'Salvar'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <ServerFormDialog
+        open={dialogOpen}
+        onOpenChange={setDialogOpen}
+        editing={editing}
+        onSaved={load}
+      />
 
       <Dialog open={!!deleting} onOpenChange={(o) => !o && setDeleting(null)}>
         <DialogContent>
@@ -364,13 +463,20 @@ const Servers = () => {
       <Card>
         <CardHeader>
           <CardTitle className="text-base flex items-center gap-2">
-            <RefreshCw className="h-4 w-4 text-primary" aria-hidden /> Sincronização
+            <RefreshCw className="h-4 w-4 text-primary" aria-hidden /> Operações no painel
           </CardTitle>
         </CardHeader>
-        <CardContent className="text-sm text-muted-foreground">
-          O botão de teste executa o login real na API do painel XUI e registra o resultado
-          (online/offline, latência e horário) no banco. A sincronização de contas clientes é
-          executada pelo mesmo endpoint quando o painel responde.
+        <CardContent className="text-sm text-muted-foreground space-y-1">
+          <p>
+            <strong>Testar conexão</strong> executa o login real na API do painel XUI e grava o
+            status (online/offline) e o horário no banco.
+          </p>
+          <p>
+            <strong>Sincronizar</strong> lista inbounds e clientes do painel.{' '}
+            <strong>Importar clientes</strong> roda em lotes de {BATCH_LIMIT} com barra de progresso
+            real (cada passo grava no banco). Revendedores, planos e teste rápido usam os endpoints
+            próprios do hook de sincronização.
+          </p>
         </CardContent>
       </Card>
     </div>

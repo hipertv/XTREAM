@@ -329,11 +329,29 @@ routerAdd(
     // 3X-UI não tem lista nativa de revendedores; usamos os inbounds cujo remark
     // começa com "rev:" (convenção do WebStream para sub-revenda) ou o endpoint
     // opcional /panel/api/sub/agents quando existir.
+    // Tudo inline: callbacks do JSVM rodam em pool separado e não podem
+    // referenciar declarações top-level do arquivo.
     let found = []
     try {
-      const ag = xuiGetAgents(cred.url, cookie)
-      if (ag && ag.length > 0) {
-        found = ag.map((a) => ({ username: a.username || '', email: a.email || '' }))
+      // Sonda do endpoint /panel/api/sub/agents (não lança; devolve []).
+      const agentsProbe = (function () {
+        try {
+          const res = $http.send({
+            url: cred.url.replace(/\/+$/, '') + '/panel/api/sub/agents',
+            method: 'GET',
+            headers: { Cookie: cookie },
+            timeout: 10,
+          })
+          if (res.statusCode < 200 || res.statusCode >= 300) return []
+          const parsed = JSON.parse(res.body)
+          const obj = parsed && parsed.obj ? parsed.obj : []
+          return Array.isArray(obj) ? obj : []
+        } catch (_) {
+          return []
+        }
+      })()
+      if (agentsProbe && agentsProbe.length > 0) {
+        found = agentsProbe.map((a) => ({ username: a.username || '', email: a.email || '' }))
       }
     } catch (_) {
       found = []
@@ -420,29 +438,6 @@ routerAdd(
   $apis.requireAuth(),
   $apis.bodyLimit(65536),
 )
-
-/** GET /panel/api/sub/agents quando o painel expõe; devolve [] se ausente. */
-function xuiGetAgents(base, cookie) {
-  try {
-    const resp = xuiGetJsonPublic(base, '/panel/api/sub/agents', cookie)
-    const obj = resp && resp.obj ? resp.obj : []
-    return Array.isArray(obj) ? obj : []
-  } catch (_) {
-    return []
-  }
-}
-
-/** Variante de xuiGetJson que NÃO lança (usada só na sondagem de agentes). */
-function xuiGetJsonPublic(base, path, cookie) {
-  const res = $http.send({
-    url: base.replace(/\/+$/, '') + path,
-    method: 'GET',
-    headers: { Cookie: cookie },
-    timeout: 10,
-  })
-  if (res.statusCode < 200 || res.statusCode >= 300) throw new Error('HTTP_' + res.statusCode)
-  return JSON.parse(res.body)
-}
 
 // ---------- POST /backend/v1/xui/servers/{id}/import-plans ----------
 // Um plano por inbound do painel (remark = nome). Real: dados vindos do painel.
