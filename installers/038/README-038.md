@@ -1,9 +1,10 @@
 # Atualização 0.3.8 do Gestor XUI — instalador revisado (auditoria aprovada)
 
 Esta pasta contém o instalador da versão 0.3.8 do Gestor XUI, revisado para
-atender às 14 correções exigidas pela auditoria independente (ChatGPT, via MCP).
-Escopo da revisão: EXCLUSIVAMENTE os 6 arquivos desta pasta. Nada no frontend,
-no layout, nos hooks do projeto Skip ou em produção foi alterado.
+atender às 14 correções exigidas pela auditoria independente (ChatGPT, via MCP)
+e, nesta rodada (0.0.31), aos 9 pontos obrigatórios do dono. Escopo da revisão:
+EXCLUSIVAMENTE os 6 arquivos desta pasta. Nada no frontend, no layout, nos hooks
+do projeto Skip ou em produção foi alterado.
 
 ## Arquivos
 
@@ -117,11 +118,73 @@ de verdade dos arquivos da atualização é o manifesto contido no pacote assina
   calcula hashes); `GERAR-ZIP-038.py` os preenche na VPS — e o item 14 faz o
   instalador EXIGIR o manifesto preenchido.
 
+## Os 9 pontos obrigatórios desta rodada (0.0.31)
+
+1. **Caminhos das migrações = manifesto do R2** — os três scripts resolvem as
+   migrações lendo `SHA256-MANIFEST.json` sob `candidato/backend/migrations`
+   (nada de lista fixa chutada). Sem manifesto, não há instalação/validação.
+2. **Python ORIGINAL do atualizador** — toda invocação Python (inclusive
+   `control.worker.call`/`worker.status`) usa
+   `domain-v1/saas-control/python/bin/python`; ausente = aborta.
+3. **Estrutura real das tabelas internas (PocketBase 0.40.6)** — confirmada com
+   `PRAGMA table_info` ANTES de qualquer consulta: `_migrations` tem apenas
+   `file` (VARCHAR PK) e `applied` (INTEGER) — a coluna `version` NÃO existe e
+   nenhuma consulta a inventa; `_collections` tem `name`/`fields`.
+4. **Nenhum rollback com operação de worker indeterminada** — `ROLLBACK-038.sh`
+   consulta o estado do `request_id` pela interface ORIGINAL (`control.worker`)
+   e RECUSA-se a iniciar se não houver `.result` (timeout = indeterminado =
+   ABORTAR, mensagem em PT-BR).
+5. **Falha de restauração interrompe a recuperação** — cada passo de
+   restauração (arquivos por inventário, bancos via `sqlite3 .restore` +
+   `integrity_check`, migrações, confiança histórica) aborta imediatamente em
+   erro, sem aviso e continuar.
+6. **Confiança histórica restaurada no caminho exato**
+   `domain-v1/saas-control/confianca-historica.json`.
+7. **Inventários restritos aos arquivos previstos no manifesto** —
+   `inventario-pre/pos-038.txt` listam SOMENTE os arquivos do
+   `SHA256-MANIFEST.json` do R2 (hooks, migrações, xui-engine,
+   xui-renewal-engine, saas-control); nenhum `*.db`/`*.sqlite*`, filas
+   (`.ready`/`.result`), backups, logs, locks ou temporários. A validação
+   reprova inventário com qualquer arquivo proibido.
+8. **Sem modo degradado** — sem inventários pré/pós VÁLIDOS (presentes,
+   formatados e coerentes com o manifesto), o rollback RECUSA-se a rodar
+   (mensagem PT-BR clara). O `tar -tzf` como base pré foi removido.
+9. **Versão/estado do atualizador via interface original** — `INSTALAR` e
+   `VALIDAR` consultam por `control.*` com o Python do item 2, geram e
+   propagam um `request_id` único (uuid) em cada chamada, registram-no no log
+   e conferem o `.result` correspondente.
+
 ## Nota de segurança
 
 - Nenhum dado fictício; nenhum dado do usuário em texto no instalador.
 - Não substitui PocketBase nem motores Python; não altera Nginx, firewall ou
   outros projetos da VPS.
 - Não publique em produção sem autorização explícita do dono.
-- A sintaxe (`bash -n` nos 3 scripts e `py_compile` no gerador) precisa ser
-  validada em ambiente com shell (VPS/CI) — o ambiente Skip não executa shell.
+
+## Comandos que o dono/auditor deve rodar na VPS (este ambiente Skip não tem shell)
+
+```bash
+cd <pasta-do-instalador-038>
+
+# 1) Sintaxe dos 3 scripts e do gerador:
+bash -n INSTALAR-038.sh
+bash -n ROLLBACK-038.sh
+bash -n VALIDAR-038.sh
+python3 -m py_compile GERAR-ZIP-038.py
+
+# 2) Análise estática (se o shellcheck estiver instalado):
+shellcheck INSTALAR-038.sh ROLLBACK-038.sh VALIDAR-038.sh
+
+# 3) Gerar hashes reais no manifesto e o ZIP de auditoria:
+python3 GERAR-ZIP-038.py
+
+# 4) Simulação sem mutação (etapa 11 — chamada real ao worker com request_id):
+sudo bash INSTALAR-038.sh --dry-run
+
+# 5) Validação pós-instalação (itens 1, 2, 3, 7 e 9 em runtime):
+sudo bash VALIDAR-038.sh
+
+# 6) SOMENTE se necessário — rollback (recusa-se sem inventários válidos,
+#    com worker indeterminado, ou se qualquer restauração falhar):
+sudo bash ROLLBACK-038.sh <diretório-da-release-038>
+```
