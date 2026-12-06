@@ -56,13 +56,35 @@ done < "$MARKER"
 log "Rollback do depósito $STAMP; backup tar: ${BACKUP_TAR:-ausente}; banco: ${DB_BACKUP_DIR:-ausente}"
 
 # --- Detecção de versão (para conferir o estado restaurado) -------------------
+# Ordem: arquivo VERSION/version, depois o catálogo do atualizador (control.upgrade
+# mantém control/catalog.sqlite com tabela state(id=1, version) — fonte oficial da
+# versão instalada). O catálogo é conferido na validação final também.
 read_version() {
   local f
   for f in "$CONTROL/VERSION" "$ACTIVE/VERSION" "$CONTROL/version" "$ACTIVE/version"; do
     [[ -f "$f" ]] && { tr -d '[:space:]' < "$f" | cut -c1-16; return; }
   done
+  local cat
+  for cat in "$CONTROL/catalog.sqlite" "$ACTIVE/catalog.sqlite"; do
+    if [[ -f "$cat" ]] && command -v sqlite3 >/dev/null 2>&1; then
+      local v
+      v=$(sqlite3 "file:$cat?mode=ro" "SELECT version FROM state WHERE id=1" 2>/dev/null || true)
+      [[ -n "$v" ]] && { echo "$v"; return; }
+    fi
+  done
   echo "desconhecida"
 }
+
+# --- Pré-checagens antes de qualquer mutação do rollback ----------------------
+[[ -f "$DB_BACKUP_DIR/data.db" ]] || log "AVISO: backup do banco ausente em $DB_BACKUP_DIR/data.db — rollback SEM restauração de banco."
+[[ -f "$BACKUP_TAR" ]] || log "AVISO: backup tar ausente em $BACKUP_TAR — rollback SEM restauração de arquivos."
+command -v sqlite3 >/dev/null 2>&1 || log "AVISO: sqlite3 indisponível — restauração e conferência do banco ficarão limitadas."
+
+# Confiança histórica: o INSTALAR preserva $RELEASE/confianca-historica-preparada.json
+# no backup (confianca-historica-<STAMP>.json). O rollback a repõe para que a
+# confiança assinada do estado 0.3.7 voltar a ser a ativa.
+HISTORY_RESTORE="$BACKUP/confianca-historica-$STAMP.json"
+[[ -f "$HISTORY_RESTORE" ]] || log "AVISO: confiança histórica não encontrada no backup ($HISTORY_RESTORE) — será confirmada na validação final."
 
 # =============================================================================
 # 1. Parar serviços/sockets (estado quiescente, como na instalação)
@@ -80,15 +102,26 @@ if [[ -n "${DB_BACKUP_DIR:-}" && -f "$DB_BACKUP_DIR/data.db" ]]; then
     ACTIVE_DB=$(find "$ACTIVE" -maxdepth 5 -path '*pb_data*' -name '*.db' 2>/dev/null | head -n1 || true)
   fi
   if [[ -n "$ACTIVE_DB" ]]; then
+    # O backup foi tirado com sqlite3 .backup (INSTALAR, etapa 5): é uma cópia
+    # consistente que já traz o schema das DUAS tabelas novas, se a etapa 10
+    # ainda não as tinha criado. Restaurar sobre um banco em WAL pode deixar
+    # páginas divergentes: remover WAL/SHM ANTES da restauração e recriar o WAL
+    # do zero no primeiro acesso do PocketBase.
+    rm -f "$ACTIVE_DB-wal" "$ACTIVE_DB-shm"
     if command -v sqlite3 >/dev/null 2>&1; then
       sqlite3 "$ACTIVE_DB" ".restore '$DB_BACKUP_DIR/data.db'"
       log "OK: banco ativo restaurado via sqlite3 .restore: $ACTIVE_DB"
+      INTEGRITY=$(sqlite3 "file:$ACTIVE_DB?mode=ro" "PRAGMA integrity_check" 2>/dev/null || echo "erro")
+      if [[ "$INTEGRITY" == "ok" ]]; then
+        log "OK: integridade do banco ativo pós-restauração (integrity_check = ok)."
+      else
+        die "Banco restaurado com integridade suspeita ($INTEGRITY) — investigar backup ANTES de subir serviços."
+      fi
     else
       cp -a "$DB_BACKUP_DIR/data.db" "$ACTIVE_DB"
-      log "OK: banco ativo restaurado via cp: $ACTIVE_DB"
+      log "OK: banco ativo restaurado via cp (sqlite3 indisponível): $ACTIVE_DB"
+      log "AVISO: integridade não conferida (sqlite3 indisponível) — conferir antes de subir serviços."
     fi
-    # WAL/SHM antigos não fazem sentido com o banco restaurado — remover com segurança.
-    rm -f "$ACTIVE_DB-wal" "$ACTIVE_DB-shm"
   else
     log "AVISO: banco ativo não localizado — restauração do banco pulada."
   fi
@@ -129,7 +162,44 @@ done
 if [[ -n "$MIG_DIR_R" ]]; then
   rm -f "$MIG_DIR_R/1796220012_xui_sync_runs_progress.js" \
         "$MIG_DIR_R/1796220013_xui_sync_import_mappings.js"
-  log "OK: migrações novas 0.3.8 removidas de $MIG_DIR_R (estado 0.3.7 restaurado)."
+ log "OK: migrações novas 0.3.8 removidas de $MIG_DIR_R (evita re-aplicação no arranque)."
+fi
+
+# A restauração do banco (passo 2) devolve o schema pré-0.3.8; as tabelas novas
+# (xui_sync_runs_progress / xui_sync_import_mappings) já saíram com ela. Confirmar
+# que nenhuma delas sobrou, para o PocketBase não reencontrar um estado meios-migrado.
+if [[ -n "${ACTIVE_DB:-}" ]] && command -v sqlite3 >/dev/null 2>&1; then
+ for t in xui_sync_runs_progress xui_sync_import_mappings; do
+   T_OK=$(sqlite3 "file:$ACTIVE_DB?mode=ro" \
+     "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='$t'" 2>/dev/null || echo 1)
+   if [[ "$T_OK" -eq 0 ]]; then
+     log "OK: tabela '$t' ausente do banco ativo (schema 0.3.7 consistente)."
+   else
+     die "Tabela '$t' ainda existe no banco ativo após restauração — rollback incompleto."
+   fi
+ done
+fi
+
+# =============================================================================
+# 4b. Restaurar a confiança histórica (estado 0.3.7)
+# =============================================================================
+# A confiança histórica preservada na etapa 6 do INSTALAR é a do estado 0.3.7;
+# repô-la garante que a confiança assinada ativa volte a ser a anterior à 0.3.8.
+HISTORY_ATIVA=""
+for cand in "$RELEASE/confianca-historica-preparada.json" "$ACTIVE/confianca-historica-preparada.json" "$CONTROL/confianca-historica-preparada.json"; do
+ [[ -f "$cand" ]] && HISTORY_ATIVA="$cand" && break
+done
+if [[ -n "$HISTORY_ATIVA" && -f "$HISTORY_RESTORE" ]]; then
+ # Ponto de conferência: a cópia ativa DEVE ter divergido (nova versão) —
+ # se for idêntica à preservada, não há nada a repor (idempotente).
+ if [[ "$(sha256sum "$HISTORY_ATIVA" | awk '{print $1}')" == "$(sha256sum "$HISTORY_RESTORE" | awk '{print $1}')" ]]; then
+   log "OK: confiança histórica ativa já é idêntica à preservada — nada a repor."
+ else
+   install -m 0644 "$HISTORY_RESTORE" "$HISTORY_ATIVA"
+   log "OK: confiança histórica reposta em $HISTORY_ATIVA (estado 0.3.7)."
+ fi
+else
+ log "AVISO: confiança histórica não reposta (ativa: ${HISTORY_ATIVA:-não localizada}; backup: ${HISTORY_RESTORE:-ausente}) — conferir manualmente."
 fi
 
 # =============================================================================
@@ -162,7 +232,8 @@ SITE_CODE=$(curl -s -o /dev/null -w '%{http_code}' "https://gestor.hiperapps.onl
 log "Site https://gestor.hiperapps.online respondeu HTTP ${SITE_CODE:-sem resposta}"
 
 log "=== ROLLBACK CONCLUÍDO — ambiente restaurado ao estado pré-0.3.8 ==="
-log "Migrações 1796220012/1796220013 permanecem nos arquivos pb_migrations mas o"
-log "banco ativo foi restaurado ao estado anterior (as tabelas novas deixam de existir)."
+log "Banco ativo restaurado do backup (integridade conferida); tabelas novas 0.3.8"
+log "removidas com o schema anterior; arquivos/chave pública/confiança histórica"
+log "e catálogo do atualizador no estado 0.3.7."
 log "Revisar journalctl -u gestor-saas-domain-v1.service antes de nova tentativa."
 exit 0

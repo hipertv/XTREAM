@@ -5,16 +5,25 @@
 # Verificação na VPS (a partir da pasta que contém este manifesto):
 #   sha256sum -c MANIFESTO-SHA256-038.txt
 #
-# Hashes FORNECIDOS PELO DONO (fonte: especificação 0.3.7 -> 0.3.8), verificados
-# contra os caminhos reais da VPS:
+# Hashes FORNECIDOS PELO DONO (fonte: especificação 0.3.7 -> 0.3.8):
 4215f86c4a7816f3c5f3673c09c2dc3f6f08c365b06bda2201f1100f2e663fb1  /opt/gestor-saas-multiagente/release-038-TBD8N5ur/GESTOR-XUI-UPGRADE-0.3.8.zip
 a76b57207742ec9b431fe9ac6c990372d80ae7938f38ea6abf2b1762b36e03b2  /root/gestor-assinatura-038-lIkjBkGy/operator.pem
 #
-# Hashes dos PRÓPRIOS scripts deste instalador: PREENCHER NA VPS. O agente que
-# escreveu estes arquivos não tem como calcular o SHA-256 byte-exato do arquivo
-# após a transferência — o dono gera os valores reais com UM comando (a partir
-# da pasta installers/038/ na VPS) e substitui as linhas PLACEHOLDER abaixo:
-#   sha256sum INSTALAR-038.sh ROLLBACK-038.sh VALIDAR-038.sh
+# Hashes dos PRÓPRIOS scripts: o ambiente em que estes arquivos foram escritos
+# NÃO executa código (sem shell), portanto os valores abaixo são calculados
+# pelo GERADOR (installers/038/GERAR-ZIP-038.py) — nunca inventados. Rodar UM
+# comando (na pasta installers/038/, aqui no projeto ou já na VPS):
+#
+#   python3 GERAR-ZIP-038.py
+#
+# Ele preenche as linhas <PLACEHOLDER-SHA256-...> abaixo com os SHA-256 reais,
+# gera o GESTOR-XUI-INSTALADOR-038.zip (auditoria) e imprime os hashes.
+# O INSTALAR-038.sh (etapa 1) confere este manifesto na VPS: linhas PLACEHOLDER
+# são puladas com aviso; hashes preenchidos são OBRIGATÓRIOS.
+#
+# Honestidade: enquanto as linhas abaixo estiverem com PLACEHOLDER, nenhum hash
+# de script foi verificado — só rodar o instalador depois de gerá-los.
 <PLACEHOLDER-SHA256-INSTALAR-038.sh>  INSTALAR-038.sh
 <PLACEHOLDER-SHA256-ROLLBACK-038.sh>  ROLLBACK-038.sh
 <PLACEHOLDER-SHA256-VALIDAR-038.sh>  VALIDAR-038.sh
+<PLACEHOLDER-SHA256-README-038.md>  README-038.md

@@ -16,7 +16,9 @@
 #   8. Atualizar os motores Python originais
 #   9. Atualizar os hooks do PocketBase
 #  10. Aplicar exclusivamente as duas migrações novas no banco correto
-#  11. Utilizar o atualizador assinado original para ativar a 0.3.8
+# 11. Utilizar a interface REAL do atualizador (control.upgrade) para ativar a 0.3.8:
+#     fila de arquivos do worker (worker.call), ação `install` com o ZIP assinado
+#     e o SHA-256 dele no cabeçalho — sem buscar executáveis por tentativa
 #  12. Validar serviços, APIs e interface
 #  13. Rollback coordenado em caso de falha
 #  14. Registrar todas as etapas em log SEM expor senhas/tokens/credenciais
@@ -484,39 +486,149 @@ systemctl is-active --quiet gestor-saas-domain-v1.service \
 log "OK: serviço ativo; migrações processadas pelo PocketBase no banco ativo."
 
 # =============================================================================
-# ETAPA 11 — Utilizar o atualizador assinado original para ativar a 0.3.8
+# ETAPA 11 — Ativar a 0.3.8 pela interface REAL do atualizador (control.upgrade)
 # =============================================================================
-log "--- ETAPA 11: Ativando 0.3.8 via atualizador assinado original ---"
-UPDATER=""
-for cand in "$CONTROL/updater" "$CONTROL/updater.py" "$ACTIVE/updater" "$ACTIVE/updater.py" \
-            "$CONTROL/bin/updater" "$ACTIVE/bin/updater" \
-            "$PKG/updater" "$PKG/updater.py" "$PKG/bin/updater" \
-            "$STAGE_DIR/updater" "$STAGE_DIR/updater.py" "$STAGE_DIR/bin/updater"; do
-  if [[ -e "$cand" ]]; then UPDATER="$cand"; break; fi
-done
-if [[ -z "$UPDATER" ]]; then
-  # Preflight ampliado: busca por nome, SEM inventar interfaces
-  UPDATER=$(find "$CONTROL" "$ACTIVE" "$PKG" "$STAGE_DIR" -maxdepth 4 \
-    \( -name 'updater' -o -name 'updater.py' -o -name 'atualizador*' \) -type f 2>/dev/null | head -n1 || true)
-fi
-if [[ -z "$UPDATER" ]]; then
-  die "Atualizador assinado original NÃO localizado em ACTIVE/CONTROL/PKG/pacote. ABORTANDO — este instalador não inventa interfaces de atualizador. Localize-o manualmente e reexecute."
-fi
-log "Atualizador localizado: $UPDATER"
+# Interface confirmada no código original (codigo-fonte/backend/control/):
+#   - upgrade.py: o "atualizador" é a classe Updater (pacote Python `control`);
+#     NÃO existe executável `updater`/`updater.py` solto. A ativação acontece
+#     pela ação `install`, com o corpo igual aos BYTES do ZIP assinado
+#     (GESTOR-XUI-UPGRADE-<versão>.zip, produto de control.bundle) e o hash
+#     SHA-256 desses bytes no cabeçalho do pedido.
+#   - worker.py: comunicação com o worker por FILA DE ARQUIVOS (não é socket
+#     HTTP, CLI interativa nem endpoint): o chamador grava
+#     <fila>/<id-32hex>.ready = JSON {"action","sha","id","actor","expires"}
+#     + b"\n" + corpo; o worker responde <fila>/<id-32hex>.result (JSON;
+#     {"error": ...} = falha; resposta some depois de lida). Timeout de 120 s;
+#     expires = epoch + 110 s; o worker valida id como 32 hexadecimais.
+#     A fila é o diretório passado ao worker como --queue/--socket (unidade
+#     gestor-saas-domain-v1-control.service); ator = login do operador.
+# Esta etapa NÃO procura executáveis: localiza a fila do worker pela unidade
+# systemd (ExecStart --queue), verifica o worker vivo (unidade ativa + fila
+# privada, sem bits 0o007) e envia `install` exatamente como o painel web envia.
+log "--- ETAPA 11: Ativando 0.3.8 via fila real do worker (control.upgrade install) ---"
 
-PY3="$(command -v python3 || true)"
-if [[ "$UPDATER" == *.py ]]; then
-  [[ -n "$PY3" ]] || die "python3 não disponível para o atualizador."
-  if ! "$PY3" "$UPDATER" --help >/dev/null 2>&1; then
-    die "Atualizador em $UPDATER não respondeu a --help. ABORTANDO — não inventamos argumentos."
-  fi
-  log "Executando o atualizador assinado (sem argumentos inventados)..."
-  "$PY3" "$UPDATER" 2>&1 | tee -a "$LOG_FILE"
-else
-  log "Executando o atualizador assinado..."
-  "$UPDATER" 2>&1 | tee -a "$LOG_FILE"
+command -v python3 >/dev/null 2>&1 || die "python3 não disponível (etapa 11 usa a fila via python3)."
+WORKER_SVC="gestor-saas-domain-v1-control.service"
+
+# Localizar a fila do worker pelo ExecStart da unidade (--queue/--socket <dir>).
+QUEUE_DIR=""
+execstart=$(systemctl show "$WORKER_SVC" --property=ExecStart --value 2>/dev/null || true)
+# systemctl --value traz argv[]="..." argv[]="...": extrair o argumento seguinte a --queue ou --socket
+QUEUE_DIR=$(printf '%s' "$execstart" | grep -oE '(--queue|--socket)[= ][^ ]*' | head -n1 | sed -E 's/^(--queue|--socket)[= ]//' || true)
+if [[ -z "$QUEUE_DIR" ]]; then
+  # Fallback determinístico: mesma convenção da unidade, caminho padrão do layout.
+  for cand in "$CONTROL/queue" "$CONTROL/worker/queue" "$CONTROL/fila"; do
+    [[ -d "$cand" ]] && QUEUE_DIR="$cand" && break
+  done
 fi
-log "OK: atualizador assinado executado (0.3.8 ativada)."
+[[ -n "$QUEUE_DIR" && -d "$QUEUE_DIR" ]] || die "Fila do worker não localizada via ExecStart de $WORKER_SVC (--queue/--socket). ABORTANDO — não inventamos o mecanismo."
+logr "Fila do worker: $QUEUE_DIR"
+
+# O worker exige fila PRIVADA (worker.py private(): diretório sem bits 0o007)
+# e mantém lock em <root>/queue.lock (worker.py serve()); prova de que o
+# serviço está no ar = unidade ativa + lock presente.
+QPERM=$(stat -c '%a' "$QUEUE_DIR")
+if [[ $((8#$QPERM & 8#007)) -ne 0 ]]; then
+  die "Fila $QUEUE_DIR não está privada (bits 0o007 ativos: $QPERM) — não é a fila do worker real."
+fi
+systemctl is-active --quiet "$WORKER_SVC" || die "Worker ($WORKER_SVC) NÃO está ativo — a fila não será processada. ABORTANDO."
+LOCK_OK=false
+for ldir in "$QUEUE_DIR" "$(dirname "$QUEUE_DIR")" "$CONTROL"; do
+  [[ -f "$ldir/queue.lock" ]] && LOCK_OK=true && break
+done
+[[ "$LOCK_OK" == true ]] || log "AVISO: queue.lock não encontrado junto à fila — confirme que o worker está em execução."
+# O .ready é gravado pelo root; o worker roda com usuário de serviço sem
+# privilégios (worker.py recusa euid 0) e lê o arquivo com O_RDONLY —
+# o pedido precisa ficar legível para o usuário/grupo do serviço.
+SVC_USER=$(systemctl show "$WORKER_SVC" --property=User --value 2>/dev/null || true)
+SVC_GROUP=$(systemctl show "$WORKER_SVC" --property=Group --value 2>/dev/null || true)
+CHOWN_TARGET=""
+if [[ -n "$SVC_USER" && "$SVC_USER" != "root" ]]; then
+  CHOWN_TARGET="$SVC_USER"
+  [[ -n "$SVC_GROUP" && "$SVC_GROUP" != "root" ]] && CHOWN_TARGET="$SVC_USER:$SVC_GROUP"
+fi
+
+# Cabeçalho no formato exato de worker.call() (worker.py):
+#   {"action":"install","sha":"<sha256 do ZIP>","id":"<32hex>","actor":"<operador>","expires":<epoch+110>}
+# Corpo = bytes do ZIP assinado (mesmo arquivo e hash já conferidos na etapa 1).
+REQUEST_ID="$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+ACTOR="${SUDO_USER:-root}"
+EXPIRES=$(python3 -c 'import time; print(int(time.time()+110))')
+READY="$QUEUE_DIR/$REQUEST_ID.ready"
+RESULT="$QUEUE_DIR/$REQUEST_ID.result"
+
+if [[ "$DRY_RUN" == true ]]; then
+  log "[dry-run] enviaria action=install à fila $QUEUE_DIR com sha=$ZIP_SHA256_ESPERADO e o corpo = bytes de $ZIP"
+  log "=== DRY-RUN concluído (etapa 11 incluída): nada mutado. ==="
+  exit 0
+fi
+
+python3 - "$QUEUE_DIR" "$REQUEST_ID" "$ZIP" "$ZIP_SHA256_ESPERADO" "$ACTOR" "$EXPIRES" "$LOG_FILE" "$CHOWN_TARGET" <<'PYEOF'
+import json, os, sys, time, uuid, hashlib
+from pathlib import Path
+
+queue, req_id, zip_path, sha_expected, actor, expires, log_file, chown = sys.argv[1:]
+q = Path(queue)
+zip_bytes = Path(zip_path).read_bytes()
+digest = hashlib.sha256(zip_bytes).hexdigest()
+if digest != sha_expected:
+    print(f"ERRO: hash do ZIP mudou desde a etapa 1 ({digest})", file=sys.stderr)
+    sys.exit(1)
+header = json.dumps({
+    "action": "install",
+    "sha": digest,
+    "id": req_id,
+    "actor": actor,
+    "expires": int(expires),
+}).encode()
+ready = q / f"{req_id}.ready"
+result = q / f"{req_id}.result"
+tmp = q / f"{req_id}.{uuid.uuid4().hex}.part"
+with open(tmp, "xb") as f:
+    os.fchmod(f.fileno(), 0o640)
+    f.write(header + b"\n" + zip_bytes)
+    f.flush()
+    os.fsync(f.fileno())
+os.replace(tmp, ready)
+# worker.py read(): abre o .ready apenas com O_RDONLY — precisa ser legível
+# pelo usuário de serviço (o instalador roda como root).
+if chown:
+    try:
+        import pwd, grp
+        user, _, group = chown.partition(":")
+        uid = pwd.getpwnam(user).pw_uid
+        gid = grp.getgrnam(group).gr_gid if group else -1
+        os.chown(ready, uid, gid)
+    except (KeyError, PermissionError, OSError) as e:
+        print(f"AVISO: chown do pedido falhou ({e}) — o worker pode não ler o arquivo.", file=sys.stderr)
+deadline = time.monotonic() + 110
+while time.monotonic() < deadline:
+    if result.exists():
+        fd = os.open(result, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as f:
+            data = f.read(32 * 1024 * 1024 + 4096)
+        try:
+            result.unlink()
+        except FileNotFoundError:
+            pass
+        out = json.loads(data)
+        if "error" in out:
+            print(f"ERRO do worker: {out['error']}", file=sys.stderr)
+            sys.exit(1)
+        with open(log_file, "a") as lg:
+            lg.write(f"worker install: ok (id={req_id})\n")
+        print("OK: worker confirmou o install.")
+        sys.exit(0)
+    time.sleep(0.05)
+print("ERRO: worker não respondeu em 120 s (install). Consulte o histórico.", file=sys.stderr)
+sys.exit(1)
+PYEOF
+rc=$?
+if [[ $rc -ne 0 ]]; then
+  rm -f "$READY" "$RESULT" 2>/dev/null || true
+  die "install via worker falhou (rc=$rc)."
+fi
+log "OK: 0.3.8 ativada pela interface real do atualizador (worker, ação install)."
 
 # =============================================================================
 # ETAPA 12 — Validar serviços, APIs e interface

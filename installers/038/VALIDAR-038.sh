@@ -62,6 +62,25 @@ else
   log "FALHA: versão ativa é '${CURRENT_VERSION:-desconhecida}' (esperado 0.3.8)."
   fail=$((fail+1))
 fi
+# Fonte oficial da versão instalada: catálogo do atualizador (control.upgrade
+# mantém control/catalog.sqlite, tabela state(id=1, version)). Se divergir do
+# VERSION, o estado real não é o declarado.
+if command -v sqlite3 >/dev/null 2>&1; then
+  for cat in "$CONTROL/catalog.sqlite" "$ACTIVE/catalog.sqlite"; do
+    if [[ -f "$cat" ]]; then
+      CAT_VERSION=$(sqlite3 "file:$cat?mode=ro" "SELECT version FROM state WHERE id=1" 2>/dev/null || true)
+      if [[ "$CAT_VERSION" == "0.3.8" ]]; then
+        log "OK: catálogo do atualizador ($cat) confirma 0.3.8."
+      else
+        log "FALHA: catálogo do atualizador ($cat) registra '${CAT_VERSION:-vazio}' (esperado 0.3.8)."
+        fail=$((fail+1))
+      fi
+      break
+    fi
+  done
+else
+  log "AVISO: sqlite3 indisponível — catálogo do atualizador não conferido."
+fi
 
 # --- Serviços systemd ---------------------------------------------------------
 for svc in "${SERVICES[@]}"; do
