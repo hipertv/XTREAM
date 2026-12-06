@@ -3,8 +3,11 @@
 // para filtrar a navegação e as telas no frontend.
 import { ROLE_MODULES, type Role, type RoleModuleMap } from './types'
 
+/** Papéis que aparecem no mapa de permissões (o hook /backend/v1/permissions devolve estes 4). */
+export const PERMISSION_ROLES = ['superadmin', 'admin', 'reseller', 'support'] as const
+
 /** Padrões quando um papel ainda não tem linha em role_permissions. */
-export const DEFAULT_ROLE_PERMISSIONS: Record<Role, RoleModuleMap> = {
+export const DEFAULT_ROLE_PERMISSIONS: Record<(typeof PERMISSION_ROLES)[number], RoleModuleMap> = {
   superadmin: Object.fromEntries(ROLE_MODULES.map((m) => [m, true])),
   admin: Object.fromEntries(
     ROLE_MODULES.filter((m) => m !== 'settings').map((m) => [m, true]),
@@ -51,7 +54,10 @@ export function resolvePermissions(
   role: Role | undefined,
   saved: RoleModuleMap | null | undefined,
 ): RoleModuleMap {
-  const base = DEFAULT_ROLE_PERMISSIONS[role ?? 'support'] ?? {}
+  const base =
+    (role && role in DEFAULT_ROLE_PERMISSIONS
+      ? DEFAULT_ROLE_PERMISSIONS[role as (typeof PERMISSION_ROLES)[number]]
+      : undefined) ?? {}
   if (!saved || typeof saved !== 'object') return base
   return { ...base, ...saved }
 }

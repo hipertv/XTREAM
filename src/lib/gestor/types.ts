@@ -206,22 +206,6 @@ export const ROLE_MODULES = [
   'settings',
 ] as const
 
-export type AdminTenantView = {
-  id: string
-  tenant_id: string
-  name: string
-  owner_name: string
-  owner_email: string
-  active: boolean
-  subdomain: string
-  primary_color: string
-  logo_url: string
-  users: number
-  clients: number
-  invoicesPending: number
-  created: string
-}
-
 export interface AuditEntry {
   id: string
   tenant_id: string
@@ -260,13 +244,30 @@ export interface RolePermissions {
   updated: string
 }
 
-/** Payload do cadastro automático de empresa (superadmin). */
+/** Linha devolvida por GET /backend/v1/admin/tenants (hook gestor_financeiro). */
+export interface AdminTenantView {
+  id: string
+  tenant_id: string
+  name: string
+  owner_name: string
+  owner_email: string
+  active: boolean
+  subdomain: string
+  primary_color: string
+  logo_url: string
+  users: number
+  clients: number
+  invoicesPending: number
+  created: string
+}
+
+/** Payload do cadastro automático de empresa (superadmin): bind camelCase do hook. */
 export interface NewTenantWithAdmin {
   name: string
   owner_name: string
   owner_email: string
+  /** Mín. 8 caracteres — exigido pelo hook; se ausente, o frontend gera uma. */
   owner_password?: string
   subdomain?: string
   primary_color?: string
-  logo_url?: string
 }

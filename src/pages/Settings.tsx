@@ -17,12 +17,7 @@ import {
   roleLabel,
   resolvePermissions,
 } from '@/lib/gestor/permissions'
-import {
-  ROLE_MODULES,
-  type Role,
-  type RoleModuleMap,
-  type RolePermissions,
-} from '@/lib/gestor/types'
+import { ROLE_MODULES, type Role, type RoleModuleMap } from '@/lib/gestor/types'
 
 const Settings = () => {
   const { user, tenant, refreshTenant } = useSession()
@@ -43,10 +38,11 @@ const Settings = () => {
 
   const load = useCallback(async () => {
     try {
-      const rows = await listRolePermissions()
+      // GET /backend/v1/permissions devolve um MAPA por papel: { admin: {...}, reseller: {...} }.
+      const byRole = await listRolePermissions()
       const map: Record<string, RoleModuleMap> = {}
-      for (const row of rows as RolePermissions[]) {
-        map[row.role] = resolvePermissions(row.role, row.permissions)
+      for (const role of EDITABLE_ROLES) {
+        map[role] = resolvePermissions(role, byRole[role] ?? null)
       }
       setSaved(map)
       setDraft(map)
@@ -91,7 +87,7 @@ const Settings = () => {
     setSavingRole(role)
     try {
       const row = await saveRolePermissions(role, draft[role] ?? {})
-      setSaved((prev) => ({ ...prev, [role]: resolvePermissions(role, row.permissions) }))
+      setSaved((prev) => ({ ...prev, [role]: resolvePermissions(role, row) }))
       toast({ title: 'Permissões salvas', description: 'Papel: ' + roleLabel(role) })
     } catch (e) {
       toast({
@@ -108,7 +104,7 @@ const Settings = () => {
     if (!tenant) return
     setSavingBranding(true)
     try {
-      await updateTenantBranding(tenant.id, {
+      await updateTenantBranding({
         name: branding.name.trim(),
         primary_color: branding.primary_color,
         logo_url: branding.logo_url.trim(),

@@ -1,6 +1,6 @@
-// Painel Superadmin: visão multiempresa real (coleção tenants, via hook
-// /backend/v1/superadmin/*). Cadastro automático de empresa: cria o tenant
-// e o usuário admin inicial (senha gerada, exibida uma única vez).
+// Painel Superadmin: visão multiempresa real (hook /backend/v1/admin/tenants).
+// Cadastro automático de empresa: cria o tenant e o usuário admin inicial —
+// a senha (gerada no frontend ou informada) é exibida UMA única vez.
 import { useCallback, useEffect, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -25,28 +25,28 @@ import {
 } from '@/components/ui/table'
 import { useToast } from '@/hooks/use-toast'
 import { getErrorMessage } from '@/lib/pocketbase/errors'
-import { formatDate } from '@/lib/gestor/format'
-import { listTenants, createTenantWithAdmin } from '@/lib/gestor/api'
-import type { Tenant } from '@/lib/gestor/types'
+import { formatDate, formatCurrency } from '@/lib/gestor/format'
+import { listAllTenants, createTenantWithAdmin } from '@/lib/gestor/api'
+import type { AdminTenantView } from '@/lib/gestor/types'
 
 const SuperAdmin = () => {
   const { toast } = useToast()
 
-  const [tenants, setTenants] = useState<Tenant[]>([])
+  const [tenants, setTenants] = useState<AdminTenantView[]>([])
   const [loading, setLoading] = useState(true)
   const [createOpen, setCreateOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [form, setForm] = useState({ name: '', admin_name: '', admin_email: '' })
   const [formErrors, setFormErrors] = useState<Record<string, string>>({})
   const [created, setCreated] = useState<{
-    tenant: Tenant
+    name: string
     admin_email: string
     password: string
   } | null>(null)
 
   const load = useCallback(async () => {
     try {
-      setTenants(await listTenants())
+      setTenants(await listAllTenants())
     } catch (e) {
       toast({
         title: 'Erro ao carregar empresas',
@@ -65,6 +65,7 @@ const SuperAdmin = () => {
   const validate = () => {
     const errs: Record<string, string> = {}
     if (!form.name.trim()) errs.name = 'Informe o nome da empresa'
+    if (!form.admin_name.trim()) errs.admin_name = 'Informe o nome do responsável'
     if (!form.admin_email.trim() || !/^\S+@\S+\.\S+$/.test(form.admin_email.trim()))
       errs.admin_email = 'Informe um e-mail válido para o admin'
     setFormErrors(errs)
@@ -77,10 +78,14 @@ const SuperAdmin = () => {
     try {
       const result = await createTenantWithAdmin({
         name: form.name.trim(),
-        admin_name: form.admin_name.trim() || undefined,
-        admin_email: form.admin_email.trim().toLowerCase(),
+        owner_name: form.admin_name.trim(),
+        owner_email: form.admin_email.trim().toLowerCase(),
       })
-      setCreated(result)
+      setCreated({
+        name: result.name,
+        admin_email: result.owner_email,
+        password: result.password,
+      })
       setCreateOpen(false)
       setForm({ name: '', admin_name: '', admin_email: '' })
       load()
@@ -114,23 +119,25 @@ const SuperAdmin = () => {
           <TableHeader>
             <TableRow>
               <TableHead>Empresa</TableHead>
+              <TableHead>Responsável</TableHead>
               <TableHead>Status</TableHead>
-              <TableHead>Plano</TableHead>
-              <TableHead>Renovação</TableHead>
+              <TableHead>Usuários</TableHead>
+              <TableHead>Clientes</TableHead>
+              <TableHead>Pendente</TableHead>
               <TableHead>Criada em</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {loading && (
               <TableRow>
-                <TableCell colSpan={5} className="text-center text-muted-foreground py-8">
+                <TableCell colSpan={7} className="text-center text-muted-foreground py-8">
                   Carregando empresas…
                 </TableCell>
               </TableRow>
             )}
             {!loading && tenants.length === 0 && (
               <TableRow>
-                <TableCell colSpan={5} className="text-center text-muted-foreground py-8">
+                <TableCell colSpan={7} className="text-center text-muted-foreground py-8">
                   Nenhuma empresa cadastrada. Crie a primeira com “Nova empresa”.
                 </TableCell>
               </TableRow>
@@ -139,12 +146,17 @@ const SuperAdmin = () => {
               <TableRow key={t.id}>
                 <TableCell className="font-medium">{t.name}</TableCell>
                 <TableCell>
+                  {t.owner_name || '—'}
+                  <span className="block text-xs text-muted-foreground">{t.owner_email}</span>
+                </TableCell>
+                <TableCell>
                   <Badge variant={t.active ? 'default' : 'secondary'}>
                     {t.active ? 'Ativa' : 'Inativa'}
                   </Badge>
                 </TableCell>
-                <TableCell>{t.plan_name || '—'}</TableCell>
-                <TableCell>{formatDate(t.expires_at)}</TableCell>
+                <TableCell>{t.users}</TableCell>
+                <TableCell>{t.clients}</TableCell>
+                <TableCell>{formatCurrency(t.invoicesPending)}</TableCell>
                 <TableCell>{formatDate(t.created)}</TableCell>
               </TableRow>
             ))}
@@ -152,13 +164,39 @@ const SuperAdmin = () => {
         </Table>
       </div>
 
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-sm font-medium text-muted-foreground">
+            Totais da visão multiempresa
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="grid gap-4 sm:grid-cols-3">
+          <div>
+            <p className="text-xs text-muted-foreground">Empresas</p>
+            <p className="text-xl font-bold">{tenants.length}</p>
+          </div>
+          <div>
+            <p className="text-xs text-muted-foreground">Usuários</p>
+            <p className="text-xl font-bold">
+              {tenants.reduce((acc, t) => acc + (t.users || 0), 0)}
+            </p>
+          </div>
+          <div>
+            <p className="text-xs text-muted-foreground">Clientes</p>
+            <p className="text-xl font-bold">
+              {tenants.reduce((acc, t) => acc + (t.clients || 0), 0)}
+            </p>
+          </div>
+        </CardContent>
+      </Card>
+
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>Nova empresa</DialogTitle>
             <DialogDescription>
-              Cria o tenant e um usuário admin inicial. A senha é gerada pelo servidor e exibida uma
-              única vez.
+              Cria o tenant e um usuário admin inicial. A senha é gerada automaticamente e exibida
+              uma única vez após a criação.
             </DialogDescription>
           </DialogHeader>
           <div className="grid gap-4 py-2">
@@ -174,13 +212,17 @@ const SuperAdmin = () => {
               {formErrors.name && <p className="text-sm text-destructive">{formErrors.name}</p>}
             </div>
             <div className="grid gap-2">
-              <Label htmlFor="ten-admin-name">Nome do admin (opcional)</Label>
+              <Label htmlFor="ten-admin-name">Nome do responsável</Label>
               <Input
                 id="ten-admin-name"
                 value={form.admin_name}
                 onChange={(e) => setForm({ ...form, admin_name: e.target.value })}
                 autoComplete="off"
+                aria-invalid={Boolean(formErrors.admin_name)}
               />
+              {formErrors.admin_name && (
+                <p className="text-sm text-destructive">{formErrors.admin_name}</p>
+              )}
             </div>
             <div className="grid gap-2">
               <Label htmlFor="ten-admin-email">E-mail do admin</Label>
@@ -218,7 +260,7 @@ const SuperAdmin = () => {
           </DialogHeader>
           <div className="space-y-2 text-sm">
             <p>
-              Empresa: <span className="font-medium">{created?.tenant.name}</span>
+              Empresa: <span className="font-medium">{created?.name}</span>
             </p>
             <p>
               Admin: <span className="font-medium">{created?.admin_email}</span>

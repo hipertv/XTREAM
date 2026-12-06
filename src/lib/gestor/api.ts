@@ -21,7 +21,6 @@ import type {
   Renewal,
   Role,
   RoleModuleMap,
-  RolePermissions,
   Server,
   Tenant,
   User,
@@ -187,75 +186,133 @@ export async function listInvoices(): Promise<Invoice[]> {
 }
 
 export async function createInvoice(data: NewInvoice): Promise<Invoice> {
-  return (await pb.send('/backend/v1/finance/invoices', {
+  // Hook: POST /backend/v1/invoices — bind camelCase (dueDate/clientId) e responde
+  // { success, data: { id, status } }; o registro gravado vem da coleção invoices.
+  const res = (await pb.send('/backend/v1/invoices', {
     method: 'POST',
-    body: data,
+    body: {
+      description: data.description,
+      amount: data.amount,
+      dueDate: data.due_date || '',
+      clientId: data.client_id || '',
+      notes: data.notes || '',
+    },
+  })) as { success?: boolean; data?: { id?: string; status?: string } }
+  const newId = res?.data?.id
+  if (!newId) throw new Error('Servidor não retornou o id da cobrança criada')
+  return (await pb.collection('invoices').getOne(newId, {
+    expand: 'client_id,created_by',
   })) as Invoice
 }
 
 /** Baixa de pagamento: status real via hook (audita a ação). */
-export async function payInvoice(id: string): Promise<Invoice> {
-  return (await pb.send('/backend/v1/finance/invoices/' + id + '/pay', {
-    method: 'POST',
-  })) as Invoice
+export async function payInvoice(id: string): Promise<void> {
+  await pb.send('/backend/v1/invoices/' + id + '/pay', { method: 'POST' })
 }
 
-export async function cancelInvoice(id: string): Promise<Invoice> {
-  return (await pb.send('/backend/v1/finance/invoices/' + id + '/cancel', {
-    method: 'POST',
-  })) as Invoice
+export async function cancelInvoice(id: string): Promise<void> {
+  await pb.send('/backend/v1/invoices/' + id + '/cancel', { method: 'POST' })
 }
 
 // ─── Permissões granulares (coleção role_permissions) ────────────────────────
 
-export async function listRolePermissions(): Promise<RolePermissions[]> {
-  return (await pb.send('/backend/v1/roles/permissions', { method: 'GET' })) as RolePermissions[]
+/** Mapa papel → módulos liberados, como devolve GET /backend/v1/permissions. */
+export type RolePermissionMap = Record<string, RoleModuleMap>
+
+export async function listRolePermissions(): Promise<RolePermissionMap> {
+  const res = (await pb.send('/backend/v1/permissions', { method: 'GET' })) as {
+    success?: boolean
+    data?: RolePermissionMap
+  }
+  return res?.data ?? {}
 }
 
 export async function saveRolePermissions(
   role: Role,
   permissions: RoleModuleMap,
-): Promise<RolePermissions> {
-  return (await pb.send('/backend/v1/roles/permissions', {
-    method: 'PUT',
-    body: { role, permissions },
-  })) as RolePermissions
+): Promise<RoleModuleMap> {
+  // Hook: POST /backend/v1/permissions — body { role, permissions } onde
+  // permissions é STRING JSON (DynamicModel bind).
+  const res = (await pb.send('/backend/v1/permissions', {
+    method: 'POST',
+    body: { role, permissions: JSON.stringify(permissions) },
+  })) as { success?: boolean; data?: { role: string; permissions: RoleModuleMap } }
+  return res?.data?.permissions ?? permissions
 }
 
 // ─── Superadmin: visão multiempresa + cadastro automático de empresa ─────────
 
+/** Gera uma senha inicial forte para o admin da empresa (exibida uma única vez). */
+function generateAdminPassword(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+  let out = ''
+  for (let i = 0; i < 12; i++) {
+    out += alphabet[Math.floor(Math.random() * alphabet.length)]
+  }
+  return out
+}
+
 export async function listAllTenants(): Promise<AdminTenantView[]> {
-  const res = (await pb.send('/backend/v1/superadmin/tenants', { method: 'GET' })) as {
+  const res = (await pb.send('/backend/v1/admin/tenants', { method: 'GET' })) as {
+    success?: boolean
     data?: AdminTenantView[]
   }
-  if (res && typeof res === 'object' && 'data' in res && Array.isArray(res.data)) return res.data
-  return (res as unknown as AdminTenantView[]) ?? []
+  if (res && typeof res === 'object' && Array.isArray(res.data)) return res.data
+  return []
+}
+
+/** Resultado real do POST /backend/v1/admin/tenants (hook gestor_financeiro). */
+export interface CreatedTenantWithAdmin {
+  id: string
+  tenant_id: string
+  name: string
+  owner_email: string
+  password: string
 }
 
 export async function createTenantWithAdmin(
   data: NewTenantWithAdmin,
-): Promise<{ tenant: Tenant; admin: User }> {
-  return (await pb.send('/backend/v1/superadmin/tenants', {
+): Promise<CreatedTenantWithAdmin> {
+  // Hook exige ownerPassword (mín. 8 chars) — gerada aqui e exibida uma única vez.
+  const payload = {
+    name: data.name,
+    ownerName: data.owner_name,
+    ownerEmail: data.owner_email,
+    ownerPassword: data.owner_password || generateAdminPassword(),
+    subdomain: data.subdomain || '',
+    primaryColor: data.primary_color || '',
+  }
+  const res = (await pb.send('/backend/v1/admin/tenants', {
     method: 'POST',
-    body: data,
-  })) as unknown as { tenant: Tenant; admin: User }
-}
-
-export async function toggleTenantActive(id: string, active: boolean): Promise<Tenant> {
-  return (await pb.send('/backend/v1/superadmin/tenants/' + id + '/active', {
-    method: 'PUT',
-    body: { active },
-  })) as unknown as Tenant
+    body: payload,
+  })) as { success?: boolean; data?: CreatedTenantWithAdmin }
+  if (res && res.data) {
+    return { ...res.data, owner_email: payload.ownerEmail, password: payload.ownerPassword }
+  }
+  throw new Error('Resposta inesperada do servidor ao criar empresa')
 }
 
 // ─── Personalização do tenant (aplicada no layout) ───────────────────────────
 
-export async function updateTenantBranding(
-  id: string,
-  data: { name?: string; primary_color?: string; logo_url?: string },
-): Promise<Tenant> {
-  return (await pb.send('/backend/v1/tenant/branding', {
-    method: 'PUT',
-    body: data,
-  })) as unknown as Tenant
+export async function updateTenantBranding(data: {
+  name?: string
+  primary_color?: string
+  logo_url?: string
+  subdomain?: string
+}): Promise<{ name: string; primary_color: string; logo_url: string; subdomain: string }> {
+  // Hook: PATCH /backend/v1/tenant/branding — bind camelCase (primaryColor/logoUrl).
+  const res = (await pb.send('/backend/v1/tenant/branding', {
+    method: 'PATCH',
+    body: {
+      name: data.name || '',
+      primaryColor: data.primary_color || '',
+      logoUrl: data.logo_url || '',
+      subdomain: data.subdomain || '',
+    },
+  })) as {
+    success?: boolean
+    data?: { name: string; primary_color: string; logo_url: string; subdomain: string }
+  }
+  if (res && res.data) return res.data
+  throw new Error('Resposta inesperada do servidor ao salvar personalização')
 }
