@@ -131,32 +131,35 @@ routerAdd(
 // persistir. Valor já com prefixo enc:v1: é mantido (idempotente). Sem a
 // secret XUI_CRED_KEY disponível, a credencial NÃO é gravada em claro — o
 // endpoint continua respondendo "aguardando credencial".
-const xuiCredLib = require(__hooks + '/xui_credentials.js')
-
-const XUI_CRED_FIELDS = ['api_key', 'master_password']
-
-const encryptServerCredentials = (record) => {
-  let changed = false
-  XUI_CRED_FIELDS.forEach((field) => {
-    const raw = record.getString(field)
-    if (!raw) return
-    if (raw.indexOf(xuiCredLib.CRED_PREFIX) === 0) return
-    const encrypted = xuiCredLib.encryptCredential(raw)
-    if (encrypted) {
-      record.set(field, encrypted)
-      changed = true
-    }
-  })
-  return changed
-}
+//
+// ESCOPO (JSVM): o require da lib, os campos e a função de cifra ficam
+// DENTRO de cada callback — declarações de nível de topo não são visíveis
+// dentro de callbacks (pool de VM separado; ReferenceError em runtime).
 
 onRecordCreateRequest('xui_servers', (e) => {
-  encryptServerCredentials(e.record)
+  const credLib = require(__hooks + '/xui_credentials.js')
+  const fields = ['api_key', 'master_password']
+  fields.forEach((field) => {
+    const raw = e.record.getString(field)
+    if (!raw) return
+    if (raw.indexOf(credLib.CRED_PREFIX) === 0) return // já cifrada: mantém
+    const encrypted = credLib.encryptCredential(raw)
+    if (encrypted) e.record.set(field, encrypted)
+    // encrypted '' = secret ausente ou falha: o valor plano NÃO é gravado.
+  })
   e.next()
 })
 
 onRecordUpdateRequest('xui_servers', (e) => {
-  encryptServerCredentials(e.record)
+  const credLib = require(__hooks + '/xui_credentials.js')
+  const fields = ['api_key', 'master_password']
+  fields.forEach((field) => {
+    const raw = e.record.getString(field)
+    if (!raw) return
+    if (raw.indexOf(credLib.CRED_PREFIX) === 0) return // já cifrada: mantém
+    const encrypted = credLib.encryptCredential(raw)
+    if (encrypted) e.record.set(field, encrypted)
+  })
   e.next()
 })
 
