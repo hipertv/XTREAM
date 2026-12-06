@@ -249,8 +249,8 @@ const Servers = () => {
         <div>
           <h2 className="text-2xl font-bold">Servidores XUI</h2>
           <p className="text-sm text-muted-foreground">
-            Cadastre os painéis 3X-UI/WebStream com todos os campos do schema. Teste de conexão,
-            sincronização e importações reais.
+            Integração XUI.ONE (referência WebStream/3X-UI): teste de conexão, sincronização,
+            importações e teste rápido — tudo real, via hooks do backend.
           </p>
         </div>
         <Button
@@ -323,7 +323,10 @@ const Servers = () => {
                   </TableCell>
                   <TableCell className="max-w-56">
                     <div className="truncate">{s.api_url}</div>
-                    <div className="text-xs text-muted-foreground">{s.api_type || '—'}</div>
+                    {/* Exibição padronizada XUI.ONE: nesta fase o painel só
+                        trabalha com a integração XUI.ONE (pedido do dono). O
+                        valor real do banco não é alterado nem regravado. */}
+                    <div className="text-xs text-muted-foreground">XUI.ONE</div>
                   </TableCell>
                   <TableCell>
                     <Badge variant={s.api_key_set || s.master_password_set ? 'default' : 'outline'}>

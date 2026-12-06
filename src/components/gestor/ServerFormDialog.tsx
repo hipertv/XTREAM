@@ -28,10 +28,15 @@ import { createServer, updateServer } from '@/lib/gestor/api'
 import { useSession } from '@/lib/gestor/session'
 import type { NewServer, Server } from '@/lib/gestor/types'
 
+// Tipo de API FIXO: nesta fase só XUI.ONE é suportado (pedido do dono). Outros
+// tipos ficam ocultos/desativados sem apagar o código — o campo api_type segue
+// no banco (registros existentes intactos) e o valor enviado é sempre 'xui.one'.
+const SERVER_API_TYPE = 'xui.one'
+
 const emptyForm = {
   name: '',
   api_url: '',
-  api_type: 'standard',
+  api_type: SERVER_API_TYPE,
   master_username: '',
   master_password: '',
   api_key: '',
@@ -68,7 +73,9 @@ const ServerFormDialog = ({ open, onOpenChange, editing, onSaved }: Props) => {
       setForm({
         name: editing.name,
         api_url: editing.api_url,
-        api_type: editing.api_type || 'standard',
+        // Mantém o valor real do banco para não alterar o registro; a UI
+        // exibe sempre XUI.ONE (ver SERVER_API_TYPE).
+        api_type: editing.api_type || SERVER_API_TYPE,
         master_username: editing.master_username || '',
         master_password: '',
         api_key: '',
@@ -156,7 +163,8 @@ const ServerFormDialog = ({ open, onOpenChange, editing, onSaved }: Props) => {
         <DialogHeader>
           <DialogTitle>{editing ? 'Editar servidor' : 'Novo servidor XUI'}</DialogTitle>
           <DialogDescription>
-            Campos do painel WebStream/3X-UI. As credenciais ficam apenas no backend.
+            Integração XUI.ONE (campos na referência WebStream/3X-UI). As credenciais ficam apenas
+            no backend.
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={save} className="space-y-4">
@@ -183,14 +191,19 @@ const ServerFormDialog = ({ open, onOpenChange, editing, onSaved }: Props) => {
                 onChange={(e) => set('api_url', e.target.value)}
               />
             </div>
+            {/* Tipo de API fixo em XUI.ONE — nenhum outro tipo é selecionável.
+                O antigo campo livre (Input s-type) fica oculto, não removido:
+                o valor segue gravado no banco sem que o usuário o altere. */}
+            <input type="hidden" name="api_type" value={form.api_type} readOnly />
             <div className="space-y-2">
               <Label htmlFor="s-type">Tipo de API</Label>
               <Input
                 id="s-type"
                 autoComplete="off"
-                placeholder="standard"
-                value={form.api_type}
-                onChange={(e) => set('api_type', e.target.value)}
+                readOnly
+                tabIndex={-1}
+                value="XUI.ONE"
+                aria-readonly="true"
               />
             </div>
             <div className="space-y-2">
