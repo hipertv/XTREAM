@@ -55,6 +55,7 @@ export interface XuiServer {
   template_language: string
   last_sync_at: string
   last_check_at: string
+  remote_id?: string
 }
 
 export type Server = XuiServer

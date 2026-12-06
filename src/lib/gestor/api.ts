@@ -99,6 +99,87 @@ export async function testServerConnection(
   }
 }
 
+// ─── Sincronização e importações reais do painel XUI ─────────────────────────
+
+export interface SyncResult {
+  success: boolean
+  message: string
+  code?: string
+  data?: { status?: string; inbounds?: number; totalClients?: number }
+}
+
+export async function syncServer(id: string): Promise<SyncResult> {
+  return (await pb.send('/backend/v1/xui/servers/' + id + '/sync', {
+    method: 'POST',
+  })) as SyncResult
+}
+
+export interface ImportClientsBatch {
+  success: boolean
+  message: string
+  code?: string
+  data?: {
+    total: number
+    offset: number
+    nextOffset: number
+    hasMore: boolean
+    processedThisBatch: number
+    created: number
+    updated: number
+    errors: string[]
+  }
+}
+
+/** Uma chamada = um lote real processado no painel; o frontend repete até hasMore=false. */
+export async function importClientsBatch(
+  id: string,
+  offset: number,
+  limit: number,
+  resellerId: string,
+): Promise<ImportClientsBatch> {
+  return (await pb.send('/backend/v1/xui/servers/' + id + '/import-clients', {
+    method: 'POST',
+    body: { offset: offset, limit: limit, resellerId: resellerId },
+  })) as ImportClientsBatch
+}
+
+export interface ImportResellersResult {
+  success: boolean
+  message: string
+  data?: { created: number; skipped: number; passwords: Record<string, string> }
+}
+
+export async function importResellers(id: string): Promise<ImportResellersResult> {
+  return (await pb.send('/backend/v1/xui/servers/' + id + '/import-resellers', {
+    method: 'POST',
+  })) as ImportResellersResult
+}
+
+export async function importPlans(id: string): Promise<{ success: boolean; message: string }> {
+  return (await pb.send('/backend/v1/xui/servers/' + id + '/import-plans', {
+    method: 'POST',
+  })) as { success: boolean; message: string }
+}
+
+export async function generateTrial(
+  id: string,
+): Promise<{ success: boolean; message: string; data?: { trialUser: string } }> {
+  return (await pb.send('/backend/v1/xui/servers/' + id + '/generate-trial', {
+    method: 'POST',
+  })) as { success: boolean; message: string; data?: { trialUser: string } }
+}
+
+export async function renewRemote(
+  id: string,
+  remoteId: string,
+  days: number,
+): Promise<{ success: boolean; message: string }> {
+  return (await pb.send('/backend/v1/xui/servers/' + id + '/renew-remote', {
+    method: 'POST',
+    body: { remoteId, days },
+  })) as { success: boolean; message: string }
+}
+
 export async function listPlans(): Promise<Plan[]> {
   return await pb
     .collection('plans')
