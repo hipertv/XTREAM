@@ -85,8 +85,8 @@ A etapa 11 do `INSTALAR-038.sh` implementa exatamente esse protocolo: localiza a
 
 ## Rollback (ROLLBACK-038.sh) — o que é restaurado, em ordem
 
-1. Serviços/sockets parados (estado quiescente).
-2. **Banco ativo**: WAL/SHM removidos ANTES da restauração, `sqlite3 .restore` do backup pré-implantação e `PRAGMA integrity_check` OBRIGATÓRIO (rollback interrompe se o banco restaurado não estiver íntegro).
+1. Serviços/sockets parados e **quiescência CONFIRMADA** — cada uma das unidades `gestor-saas-domain-v1.service` e `gestor-saas-domain-v1-control.service` verificada inativa, sockets inativos e **nenhum processo detendo o banco** (lsof → fuser → pgrep, inclusive WAL/SHM); se algo permanecer vivo, o rollback **aborta com mensagem em PT-BR e nada é removido**.
+2. **Banco ativo**: WAL/SHM removidos SÓ DEPOIS da quiescência confirmada no passo 1, `sqlite3 .restore` do backup pré-implantação e `PRAGMA integrity_check` OBRIGATÓRIO (rollback interrompe se o banco restaurado não estiver íntegro).
 3. **Árvore ativa** restaurada do tar de backup (hooks, motores, arquivos que deixaram de existir voltam) — escopo restrito a `$ACTIVE`.
 4. **Chave pública anterior** reposta em `operator.pem`; **migrações novas removidas** de `pb_migrations` (evita re-aplicação no arranque) e **confirmação de que as tabelas novas saíram do banco** com o schema anterior (estado 0.3.7 consistente, não meios-migrado).
    4b. **Confiança histórica** reposta do backup (`confianca-historica-<STAMP>.json`) para a cópia ativa (idempotente: se já é idêntica, nada é feito).

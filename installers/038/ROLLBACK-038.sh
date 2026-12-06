@@ -8,6 +8,10 @@
 #            Sem marcador, o mais recente de $RELEASE é usado.
 #
 # O que faz:
+#   - Confirma parada REAL dos serviços/processos que usam o banco: remove
+#     WAL/SHM somente depois de unidades systemd inativas (domínio E controle)
+#     e de nenhum processo detendo o banco (lsof → fuser → pgrep); se algo
+#     ainda estiver vivo, ABORTA com mensagem em PT-BR sem remover nada.
 #   - Restaura o banco ATIVO do backup pré-implantação (sqlite3 .backup reverso).
 #   - Restaura hooks PocketBase, motores Python e chave pública anterior.
 #   - Restaura a árvore ativa do tar de backup pré-implantação (arquivos/diretórios
@@ -94,19 +98,90 @@ for sock in "${SOCKETS[@]}"; do systemctl stop "$sock" 2>/dev/null || true; done
 for svc in "${SERVICES[@]}"; do systemctl stop "$svc" 2>/dev/null || true; done
 
 # =============================================================================
+# 1b. Verificação CONCRETA de quiescência — OBRIGATÓRIA antes de remover WAL/SHM
+# =============================================================================
+# "sleep" não é prova de parada. Antes de qualquer remoção de -wal/-shm é
+# exigido, com verificação efetiva:
+#   (a) cada uma das DUAS unidades systemd (gestor-saas-domain-v1.service e
+#       gestor-saas-domain-v1-control.service) INATIVA;
+#   (b) os dois sockets parados (um pedido poderia reabrir o serviço);
+#   (c) NENHUM processo detendo o banco ativo (lsof → fuser → pgrep).
+# Se algo ainda estiver vivo, o rollback ABORTA com mensagem clara em PT-BR e
+# os arquivos -wal/-shm NÃO são removidos.
+
+# Localizar o banco ativo (necessário tanto para a checagem de processos quanto
+# para a restauração da seção 2; bancos históricos do backup NÃO são tocados).
+ACTIVE_DB=""
+ACTIVE_DB=$(find "$ACTIVE" -maxdepth 5 -path '*pb_data*' -name 'data.db' 2>/dev/null | head -n1 || true)
+if [[ -z "$ACTIVE_DB" ]]; then
+  ACTIVE_DB=$(find "$ACTIVE" -maxdepth 5 -path '*pb_data*' -name '*.db' 2>/dev/null | head -n1 || true)
+fi
+if [[ -n "$ACTIVE_DB" ]]; then
+  log "Banco ativo localizado: $ACTIVE_DB"
+fi
+
+CONFIRMA_QUIESCENCIA() {
+  local svc sock alvo pids holders tentativas=15 tent
+  # (a) unidades systemd — domínio e controle — devem estar INATIVAS de fato
+  for svc in "${SERVICES[@]}"; do
+    tent=0
+    while systemctl is-active --quiet "$svc" 2>/dev/null; do
+      tent=$((tent+1))
+      if [[ "$tent" -ge "$tentativas" ]]; then
+        die "Serviço $svc AINDA ESTÁ ATIVO após $((tentativas*2))s de tentativas de parada — rollback ABORTADO. Nenhum arquivo -wal/-shm foi removido. Encerre a unidade manualmente (systemctl stop $svc) e examine journalctl -u $svc antes de executar o rollback novamente."
+      fi
+      log "Aguardando parada real de $svc (tentativa $tent/$tentativas)..."
+      sleep 2
+    done
+    log "OK: $svc inativo (confirmado, não presumido)."
+  done
+  # (b) sockets — enquanto ativos, um pedido pode reabrir o serviço e recriar WAL
+  for sock in "${SOCKETS[@]}"; do
+    if systemctl is-active --quiet "$sock" 2>/dev/null; then
+      die "Socket $sock AINDA ESTÁ ATIVO — um pedido poderia reabrir o serviço e recriar o WAL no meio do rollback. Rollback ABORTADO sem remover WAL/SHM. Encerre o socket (systemctl stop $sock) e execute o rollback novamente."
+    fi
+  done
+  # (c) nenhum processo pode deter o banco ativo (arquivo, WAL e SHM)
+  holders=""
+  if [[ -n "$ACTIVE_DB" ]]; then
+    if command -v lsof >/dev/null 2>&1; then
+      for alvo in "$ACTIVE_DB" "$ACTIVE_DB-wal" "$ACTIVE_DB-shm"; do
+        [[ -e "$alvo" ]] || continue
+        pids=$(lsof -t "$alvo" 2>/dev/null || true)
+        [[ -n "$pids" ]] && holders="$holders $pids"
+      done
+    elif command -v fuser >/dev/null 2>&1; then
+      if [[ -e "$ACTIVE_DB" ]]; then
+        pids=$(fuser "$ACTIVE_DB" 2>/dev/null || true)
+        [[ -n "$pids" ]] && holders="$holders $pids"
+      fi
+    fi
+  fi
+  # Rede de segurança: padrões conhecidos de processos do Gestor/PocketBase
+  if [[ -z "${holders// /}" ]] && command -v pgrep >/dev/null 2>&1; then
+    for pat in pocketbase xui_sync xui_import xui_renewal xui_engine xui_gateway; do
+      pids=$(pgrep -f "$pat" 2>/dev/null || true)
+      [[ -n "$pids" ]] && holders="$holders $pids"
+    done
+  fi
+  if [[ -n "${holders// /}" ]]; then
+    die "Processos AINDA VIVOS detendo o banco ativo (PIDs:$(printf '%s' "$holders" | tr -s ' ')) — rollback ABORTADO. Nenhum arquivo -wal/-shm foi removido. Encerre esses processos (confirme quem são antes: ps -fp <PID>) e execute o rollback novamente."
+  fi
+  log "OK: quiescência confirmada — serviços/sockets inativos e nenhum processo detendo o banco."
+}
+CONFIRMA_QUIESCENCIA
+
+# =============================================================================
 # 2. Restaurar o banco ATIVO (somente o banco ativo — bancos históricos NÃO tocados)
 # =============================================================================
+# O backup foi tirado com sqlite3 .backup (INSTALAR, etapa 5): é uma cópia
+# consistente que já traz o schema das DUAS tabelas novas, se a etapa 10
+# ainda não as tinha criado. Restaurar sobre um banco em WAL pode deixar
+# páginas divergentes: por isso o WAL/SHM é removido — porém SOMENTE AQUI,
+# depois da quiescência CONFIRMADA em 1b (unidades inativas + nenhum processo
+# com o banco aberto); o WAL é recriado do zero no primeiro acesso do PocketBase.
 if [[ -n "${DB_BACKUP_DIR:-}" && -f "$DB_BACKUP_DIR/data.db" ]]; then
-  ACTIVE_DB=$(find "$ACTIVE" -maxdepth 5 -path '*pb_data*' -name 'data.db' 2>/dev/null | head -n1 || true)
-  if [[ -z "$ACTIVE_DB" ]]; then
-    ACTIVE_DB=$(find "$ACTIVE" -maxdepth 5 -path '*pb_data*' -name '*.db' 2>/dev/null | head -n1 || true)
-  fi
   if [[ -n "$ACTIVE_DB" ]]; then
-    # O backup foi tirado com sqlite3 .backup (INSTALAR, etapa 5): é uma cópia
-    # consistente que já traz o schema das DUAS tabelas novas, se a etapa 10
-    # ainda não as tinha criado. Restaurar sobre um banco em WAL pode deixar
-    # páginas divergentes: remover WAL/SHM ANTES da restauração e recriar o WAL
-    # do zero no primeiro acesso do PocketBase.
     rm -f "$ACTIVE_DB-wal" "$ACTIVE_DB-shm"
     if command -v sqlite3 >/dev/null 2>&1; then
       sqlite3 "$ACTIVE_DB" ".restore '$DB_BACKUP_DIR/data.db'"
