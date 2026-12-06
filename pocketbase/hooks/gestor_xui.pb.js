@@ -1,0 +1,496 @@
+// Gestor XUI — hooks de domínio (multiempresa).
+// Rotas privadas apenas sob /backend/v1/ conforme padrão existente.
+// Nenhuma credencial no código: integrações externas usam segredos do backend.
+// Nota: callbacks do JSVM rodam em pool separado — toda lógica é inline,
+// sem referenciar declarações de nível superior.
+
+// ---------- onboarding de usuário ----------
+
+onRecordCreateRequest('users', (e) => {
+  const record = e.record
+  const total = $app.countRecords('users')
+
+  // Primeiro usuário da plataforma: cria empresa e assume papel admin.
+  if (total <= 1) {
+    let tenant = null
+    try {
+      tenant = $app.findFirstRecordByFilter('tenants', 'tenant_id != ""')
+    } catch (_) {
+      tenant = null
+    }
+    if (!tenant) {
+      tenant = new Record($app.findCollectionByNameOrId('tenants'))
+      tenant.set('tenant_id', 't-' + $security.randomString(10).toLowerCase())
+      tenant.set('name', 'Empresa principal')
+      tenant.set('active', true)
+      $app.save(tenant)
+    }
+    record.set('role', 'admin')
+    record.set('tenant_id', tenant.getString('tenant_id'))
+    record.set('credits', 0)
+    $app.save(record)
+
+    const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+    audit.set('tenant_id', tenant.getString('tenant_id'))
+    audit.set('actor_id', record.id)
+    audit.set('action', 'user.registered')
+    audit.set('entity', 'users')
+    audit.set('entity_id', record.id)
+    audit.set('details', { role: 'admin', bootstrap: true })
+    $app.save(audit)
+    return
+  }
+
+  // Usuário seguinte: cliente comum (sem papel) — superadmin/admin promove depois.
+  record.set('role', record.getString('role') || '')
+  record.set('tenant_id', record.getString('tenant_id') || '')
+  record.set('credits', record.getInt('credits') || 0)
+  $app.save(record)
+})
+
+// ---------- dashboard: números reais do banco ----------
+
+routerAdd(
+  'GET',
+  '/backend/v1/dashboard/summary',
+  (e) => {
+    if (!e.auth) {
+      return e.json(401, { success: false, message: 'Autenticação obrigatória' })
+    }
+    if (e.auth.collection().name !== 'users') {
+      return e.json(403, { success: false, message: 'Acesso restrito' })
+    }
+    e.response.header().set('Cache-Control', 'no-store')
+
+    const role = e.auth.getString('role')
+    const tenantId = e.auth.getString('tenant_id')
+    const tenantFilter = role === 'superadmin' ? '' : "tenant_id='" + tenantId + "'"
+
+    const count = (collection) => {
+      try {
+        return $app.countRecords(collection, tenantFilter)
+      } catch (_) {
+        return 0
+      }
+    }
+
+    let creditSum = 0
+    try {
+      const resellers = $app.findRecordsByFilter(
+        'users',
+        "role='reseller'" + (role === 'superadmin' ? '' : " && tenant_id='" + tenantId + "'"),
+        '',
+        0,
+        0,
+      )
+      resellers.forEach((r) => {
+        creditSum += r.getInt('credits')
+      })
+    } catch (_) {}
+
+    let revenue = 0
+    let expired = 0
+    let expiringSoon = 0
+    const nowMs = Date.now()
+    try {
+      $app.findRecordsByFilter('clients', tenantFilter, '', 0, 0).forEach((c) => {
+        revenue += c.getFloat('price')
+        const exp = c.getDate('expires_at')
+        if (exp && exp.time() > 0) {
+          const diffDays = (exp.time() - nowMs) / 86400000
+          if (diffDays < 0) expired++
+          else if (diffDays <= 7) expiringSoon++
+        }
+      })
+    } catch (_) {}
+
+    return e.json(200, {
+      success: true,
+      data: {
+        clients: count('clients'),
+        resellers: $app.countRecords(
+          'users',
+          "role='reseller'" + (role === 'superadmin' ? '' : " && tenant_id='" + tenantId + "'"),
+        ),
+        servers: count('xui_servers'),
+        plans: count('plans'),
+        packages: count('credit_packages'),
+        renewals: count('renewals'),
+        creditsInTenant: creditSum,
+        revenue: revenue,
+        expired: expired,
+        expiringSoon: expiringSoon,
+      },
+    })
+  },
+  $apis.requireAuth(),
+)
+
+// ---------- servidores XUI: teste de conexão real ----------
+
+routerAdd(
+  'POST',
+  '/backend/v1/xui/servers/{id}/test',
+  (e) => {
+    if (!e.auth) {
+      return e.json(401, { success: false, message: 'Autenticação obrigatória' })
+    }
+    if (e.auth.collection().name !== 'users') {
+      return e.json(403, { success: false, message: 'Acesso restrito' })
+    }
+    const role = e.auth.getString('role')
+    if (role !== 'superadmin' && role !== 'admin') {
+      return e.json(403, { success: false, message: 'Permissão insuficiente para esta operação' })
+    }
+    e.response.header().set('Cache-Control', 'no-store')
+
+    const serverId = e.request.pathValue('id')
+    let server
+    try {
+      server = $app.findRecordById('xui_servers', serverId)
+    } catch (_) {
+      return e.json(404, { success: false, message: 'Servidor não encontrado' })
+    }
+    if (role !== 'superadmin' && server.getString('tenant_id') !== e.auth.getString('tenant_id')) {
+      return e.json(403, { success: false, message: 'Servidor de outra empresa' })
+    }
+
+    const url = server.getString('api_url')
+    if (!url) {
+      return e.json(400, { success: false, message: 'Servidor sem URL de API configurada' })
+    }
+
+    // Teste de conexão REAL: login no endpoint /api/auth/login do XUI.
+    // Sem credencial não há simulação: erro explícito "aguardando credencial".
+    const apiKey = server.getString('api_key')
+    const masterUser = server.getString('master_username')
+    const masterPass = server.getString('master_password')
+    if (!apiKey && (!masterUser || !masterPass)) {
+      server.set('status', 'unknown')
+      server.set('last_check_at', new Date().toISOString())
+      $app.save(server)
+      return e.json(200, {
+        success: false,
+        code: 'AWAITING_CREDENTIAL',
+        message:
+          'Servidor cadastrado, mas aguardando credencial de API (api_key ou master_username/master_password). Nada foi testado.',
+      })
+    }
+
+    const loginPassword = apiKey || masterPass
+    try {
+      const res = $http.send({
+        url: url.replace(/\/+$/, '') + '/api/auth/login',
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: masterUser, password: loginPassword }),
+        timeout: 10,
+      })
+      const online = res.statusCode >= 200 && res.statusCode < 300
+      server.set('status', online ? 'online' : 'offline')
+      server.set('last_check_at', new Date().toISOString())
+      $app.save(server)
+
+      const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+      audit.set('tenant_id', server.getString('tenant_id'))
+      audit.set('actor_id', e.auth.id)
+      audit.set('action', 'server.connection_test')
+      audit.set('entity', 'xui_servers')
+      audit.set('entity_id', server.id)
+      audit.set('details', { status: online ? 'online' : 'offline', httpStatus: res.statusCode })
+      $app.save(audit)
+
+      return e.json(200, {
+        success: online,
+        status: online ? 'online' : 'offline',
+        message: online
+          ? 'Conexão verificada com sucesso'
+          : 'Servidor respondeu com status HTTP ' + res.statusCode,
+      })
+    } catch (err) {
+      server.set('status', 'offline')
+      server.set('last_check_at', new Date().toISOString())
+      $app.save(server)
+      return e.json(200, {
+        success: false,
+        status: 'offline',
+        message: 'Servidor inacessível: ' + (err && err.message ? err.message : 'erro de rede'),
+      })
+    }
+  },
+  $apis.requireAuth(),
+)
+
+// ---------- renovação: aplica créditos e validade reais ----------
+
+routerAdd(
+  'POST',
+  '/backend/v1/renewals/apply',
+  (e) => {
+    if (!e.auth) {
+      return e.json(401, { success: false, message: 'Autenticação obrigatória' })
+    }
+    if (e.auth.collection().name !== 'users') {
+      return e.json(403, { success: false, message: 'Acesso restrito' })
+    }
+    const role = e.auth.getString('role')
+    if (['superadmin', 'admin', 'reseller'].indexOf(role) === -1) {
+      return e.json(403, { success: false, message: 'Permissão insuficiente para esta operação' })
+    }
+    e.response.header().set('Cache-Control', 'no-store')
+
+    let body
+    try {
+      body = new DynamicModel({ clientId: '', planId: '' })
+      e.bindBody(body)
+    } catch (_) {
+      return e.json(400, { success: false, message: 'Payload inválido' })
+    }
+
+    if (!body.clientId || !body.planId) {
+      return e.json(400, { success: false, message: 'clientId e planId são obrigatórios' })
+    }
+
+    let client
+    let plan
+    try {
+      client = $app.findRecordById('clients', body.clientId)
+      plan = $app.findRecordById('plans', body.planId)
+    } catch (_) {
+      return e.json(404, { success: false, message: 'Cliente ou plano não encontrado' })
+    }
+
+    if (role !== 'superadmin') {
+      const myTenant = e.auth.getString('tenant_id')
+      if (client.getString('tenant_id') !== myTenant || plan.getString('tenant_id') !== myTenant) {
+        return e.json(403, { success: false, message: 'Registro de outra empresa' })
+      }
+    }
+
+    const credits =
+      role === 'reseller' && plan.getFloat('reseller_price') > 0
+        ? Math.round(plan.getFloat('reseller_price'))
+        : Math.round(plan.getFloat('price'))
+    const days = plan.getInt('duration_days')
+    if (days <= 0) {
+      return e.json(400, { success: false, message: 'Plano sem duração em dias configurada' })
+    }
+
+    // Débito real: revendedor precisa de créditos suficientes no próprio perfil.
+    if (role === 'reseller') {
+      const balance = e.auth.getInt('credits')
+      if (balance < credits) {
+        return e.json(402, {
+          success: false,
+          code: 'INSUFFICIENT_CREDITS',
+          message: 'Créditos insuficientes (saldo: ' + balance + ', necessário: ' + credits + ')',
+        })
+      }
+    }
+
+    let baseMs = Date.now()
+    const currentExpiry = client.getDate('expires_at')
+    if (currentExpiry && currentExpiry.time() > baseMs) {
+      baseMs = currentExpiry.time()
+    }
+    const newExpiry = new Date(baseMs + days * 86400000)
+
+    let renewalError = null
+    $app.runInTransaction(() => {
+      try {
+        if (role === 'reseller') {
+          e.auth.set('credits', e.auth.getInt('credits') - credits)
+          $app.save(e.auth)
+        }
+        client.set('expires_at', newExpiry.toISOString())
+        client.set('status', 'active')
+        client.set('is_trial', false)
+        $app.save(client)
+
+        const renewal = new Record($app.findCollectionByNameOrId('renewals'))
+        renewal.set('tenant_id', client.getString('tenant_id'))
+        renewal.set('client_id', client.id)
+        renewal.set('plan_id', plan.id)
+        renewal.set('performed_by', e.auth.id)
+        renewal.set('credits_spent', credits)
+        renewal.set('days_added', days)
+        renewal.set('valid_until', newExpiry.toISOString())
+        renewal.set('status', 'applied')
+        $app.save(renewal)
+
+        const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+        audit.set('tenant_id', client.getString('tenant_id'))
+        audit.set('actor_id', e.auth.id)
+        audit.set('action', 'renewal.applied')
+        audit.set('entity', 'clients')
+        audit.set('entity_id', client.id)
+        audit.set('details', { days: days, credits: credits, valid_until: newExpiry.toISOString() })
+        $app.save(audit)
+      } catch (errTx) {
+        renewalError = errTx
+        throw errTx
+      }
+    })
+
+    if (renewalError) {
+      return e.json(500, { success: false, message: 'Falha ao aplicar renovação' })
+    }
+
+    return e.json(200, {
+      success: true,
+      data: {
+        clientId: client.id,
+        validUntil: newExpiry.toISOString(),
+        daysAdded: days,
+        creditsSpent: credits,
+      },
+    })
+  },
+  $apis.requireAuth(),
+)
+
+// ---------- trilha de auditoria para CRUDs via PocketBase ----------
+
+onRecordAfterCreateSuccess('clients', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'client.created')
+  audit.set('entity', 'clients')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
+
+onRecordAfterUpdateSuccess('clients', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'client.updated')
+  audit.set('entity', 'clients')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
+
+onRecordAfterDeleteSuccess('clients', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'client.deleted')
+  audit.set('entity', 'clients')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
+
+onRecordAfterCreateSuccess('plans', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'plan.created')
+  audit.set('entity', 'plans')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
+
+onRecordAfterUpdateSuccess('plans', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'plan.updated')
+  audit.set('entity', 'plans')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
+
+onRecordAfterDeleteSuccess('plans', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'plan.deleted')
+  audit.set('entity', 'plans')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
+
+onRecordAfterCreateSuccess('credit_packages', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'package.created')
+  audit.set('entity', 'credit_packages')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
+
+onRecordAfterUpdateSuccess('credit_packages', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'package.updated')
+  audit.set('entity', 'credit_packages')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
+
+onRecordAfterDeleteSuccess('credit_packages', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'package.deleted')
+  audit.set('entity', 'credit_packages')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
+
+onRecordAfterCreateSuccess('xui_servers', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'server.created')
+  audit.set('entity', 'xui_servers')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
+
+onRecordAfterUpdateSuccess('xui_servers', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'server.updated')
+  audit.set('entity', 'xui_servers')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
+
+onRecordAfterDeleteSuccess('xui_servers', (e) => {
+  if (!e.auth) return
+  const audit = new Record($app.findCollectionByNameOrId('audit_log'))
+  audit.set('tenant_id', e.record.getString('tenant_id'))
+  audit.set('actor_id', e.auth.id)
+  audit.set('action', 'server.deleted')
+  audit.set('entity', 'xui_servers')
+  audit.set('entity_id', e.record.id)
+  audit.set('details', {})
+  $app.save(audit)
+})
