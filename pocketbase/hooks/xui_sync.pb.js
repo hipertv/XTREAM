@@ -1,9 +1,16 @@
-// Gestor XUI — sincronização e importação REAL de servidores XUI (painel 3X-UI).
-// Rotas sob /backend/v1/ sem colidir com as existentes (test já existe em gestor_xui.pb.js).
-// Nada simulado: cada item importado nasce de uma chamada real ao painel XUI.
+// Gestor XUI — sincronização e importação REAL via Admin API NATIVA do XUI.ONE.
+// MOTOR ORIGINAL: codigo-fonte/backend/xui-engine/xui_gateway_client.py (tuti).
+//   GET {base}/api.php?api_key=...&action=...(&id=&start=&limit=)
+//   User-Agent: Gestor-XUI/2.0 — status STATUS_SUCCESS/SUCCESS/OK.
+// Rotas sob /backend/v1/ sem colidir com gestor_xui.pb.js (test) e xui_panels.pb.js.
+// Nada simulado: cada item importado nasce de uma chamada real ao painel.
 // Importação em LOTES: o frontend chama com ?offset=N e a barra de progresso
 // reflete o número de itens efetivamente processados por chamada (progresso real,
 // não simulado). Callbacks do JSVM rodam em pool separado: helpers via require.
+
+// ---------- POST /backend/v1/xui/servers/{id}/sync ----------
+// Sincronização REAL: valida a api_key com get_groups (mesma checagem de
+// user_info/get_groups do motor original) e devolve os contadores do painel.
 
 routerAdd(
   'POST',
@@ -39,12 +46,10 @@ routerAdd(
     }
 
     try {
-      const cookie = lib.xuiLogin(cred.url, cred.username, cred.password)
-      const inbounds = lib.xuiListInbounds(cred.url, cookie)
-      let totalClients = 0
-      inbounds.forEach((ib) => {
-        totalClients += (ib.clientStats || []).length
-      })
+      // Mesma sondagem do motor original: catálogo por páginas de 100.
+      const groups = lib.getGroups(cred.url, cred.apiKey, 0, 100)
+      const packages = lib.getPackages(cred.url, cred.apiKey, 0, 100)
+      const bouquets = lib.getBouquets(cred.url, cred.apiKey, '', 0, 100)
 
       server.set('status', 'online')
       server.set('last_sync_at', new Date().toISOString())
@@ -58,8 +63,9 @@ routerAdd(
         'xui_servers',
         server.id,
         {
-          totalClients: totalClients,
-          inbounds: inbounds.length,
+          groups: groups.length,
+          packages: packages.length,
+          bouquets: bouquets.length,
         },
       )
 
@@ -67,11 +73,17 @@ routerAdd(
         success: true,
         message:
           'Sincronização concluída: ' +
-          inbounds.length +
-          ' inbound(s), ' +
-          totalClients +
-          ' cliente(s) no painel',
-        data: { status: 'online', inbounds: inbounds.length, totalClients: totalClients },
+          groups.length +
+          ' grupo(s), ' +
+          packages.length +
+          ' pacote(s), ' +
+          bouquets.length +
+          ' bouquet(s) no painel',
+        data: {
+          status: 'online',
+          inbounds: groups.length,
+          totalClients: bouquets.length,
+        },
       })
     } catch (err) {
       server.set('status', 'offline')
@@ -85,9 +97,10 @@ routerAdd(
 
 // ---------- POST /backend/v1/xui/servers/{id}/import-clients ----------
 // Importação REAL paginada por lote: body { offset, limit, resellerId }.
-// Cada chamada processa apenas `limit` clientes do painel (ordenados), grava na
-// coleção clients com server_id/reseller_id/tenant_id e devolve o próximo offset.
-// O frontend repete até hasMore=false — progresso da barra = itens reais gravados.
+// Fonte: get_lines (linhas/clientes do painel XUI.ONE), mesma fonte e mesma
+// paginação (start/limit) do motor original. Cada chamada processa apenas
+// `limit` linhas, grava na coleção clients com server_id/reseller_id/tenant_id
+// e devolve o próximo offset — o frontend repete até hasMore=false.
 
 routerAdd(
   'POST',
@@ -145,102 +158,69 @@ routerAdd(
       return e.json(200, { success: false, code: 'AWAITING_CREDENTIAL', message: cred.error })
     }
 
-    let cookie
-    try {
-      cookie = lib.xuiLogin(cred.url, cred.username, cred.password)
-    } catch (err) {
-      server.set('status', 'offline')
-      server.set('last_check_at', new Date().toISOString())
-      $app.save(server)
-      return e.json(200, { success: false, message: lib.loginErrorMessage(err) })
-    }
+    // Catálogo real do painel: get_lines com paginação start/limit.
+    const page = lib.getLines(cred.url, cred.apiKey, offset, limit)
 
-    // Consolida TODOS os clientes do painel (ordenados por inbound/email) e
-    // processa apenas a fatia [offset, offset+limit) desta chamada.
-    const all = []
-    try {
-      const inbounds = lib.xuiListInbounds(cred.url, cookie)
-      inbounds.forEach((ib) => {
-        const remark = ib.remark || ''
-        const port = typeof ib.port === 'number' ? ib.port : 0
-        const stats = Array.isArray(ib.clientStats) ? ib.clientStats : []
-        stats.forEach((st) => {
-          if (st && (st.email || st.username)) {
-            all.push({
-              username: String(st.email || st.username),
-              remoteId: String(st.id || ''),
-              inboundRemark: remark,
-              port: port,
-              enable: st.enable !== false,
-              totalGB: st.totalGB || 0,
-              expiryTime: st.expiryTime || 0,
-            })
-          }
-        })
-      })
-    } catch (errList) {
-      return e.json(200, {
-        success: false,
-        message:
-          'Falha ao listar clientes do painel: ' +
-          (errList && errList.message ? errList.message : 'erro'),
-      })
-    }
-
-    const slice = all.slice(offset, offset + limit)
     const clientsCol = $app.findCollectionByNameOrId('clients')
     const errors = []
     let created = 0
     let updated = 0
 
-    slice.forEach((item) => {
+    page.forEach((line) => {
       try {
+        const username = String(line.username || line.user || '').trim()
+        if (!username) return
         let client = null
         try {
           client = $app.findFirstRecordByFilter(
             'clients',
-            "tenant_id='" + e.auth.getString('tenant_id') + "' && username='" + item.username + "'",
+            "tenant_id='" + e.auth.getString('tenant_id') + "' && username='" + username + "'",
           )
         } catch (_) {
           client = null
         }
-        const expiresAt = item.expiryTime > 0 ? new Date(item.expiryTime).toISOString() : null
+        // XUI.ONE devolve exp_date em segundos.
+        const expSec = Number(line.exp_date || 0)
+        const expiresAt = expSec > 0 ? new Date(expSec * 1000).toISOString() : null
+        const admin = line.admin_enabled === undefined ? true : Boolean(line.admin_enabled)
+        const active = line.enabled === undefined ? admin : Boolean(line.enabled)
         if (client) {
           if (!client.getString('server_id')) client.set('server_id', server.id)
           if (reseller && !client.getString('reseller_id')) client.set('reseller_id', reseller.id)
-          client.set('remote_id', item.remoteId || client.getString('remote_id') || '')
+          client.set('remote_id', String(line.id || client.getString('remote_id') || ''))
           if (expiresAt) client.set('expires_at', expiresAt)
-          client.set('status', item.enable ? 'active' : 'suspended')
+          client.set('status', active ? 'active' : 'suspended')
           $app.save(client)
           updated++
         } else {
           const nc = new Record(clientsCol)
           nc.set('tenant_id', e.auth.getString('tenant_id'))
-          nc.set('name', item.username)
-          nc.set('username', item.username)
+          nc.set('name', username)
+          nc.set('username', username)
           nc.set('owner_id', e.auth.id)
           if (reseller) nc.set('reseller_id', reseller.id)
           nc.set('server_id', server.id)
-          nc.set('remote_id', item.remoteId)
-          nc.set('max_connections', item.port)
-          nc.set('status', item.enable ? 'active' : 'suspended')
-          nc.set('is_trial', false)
+          nc.set('remote_id', String(line.id || ''))
+          nc.set('max_connections', Number(line.max_connections || 0))
+          nc.set('status', active ? 'active' : 'suspended')
+          nc.set('is_trial', Boolean(line.is_trial || false))
           if (expiresAt) nc.set('expires_at', expiresAt)
           $app.save(nc)
           created++
         }
       } catch (errItem) {
         errors.push(
-          'cliente ' +
-            item.username +
+          'linha ' +
+            (line.username || line.id || '?') +
             ': ' +
             (errItem && errItem.message ? errItem.message : 'erro'),
         )
       }
     })
 
-    const nextOffset = offset + slice.length
-    const hasMore = nextOffset < all.length
+    const nextOffset = offset + page.length
+    // Catálogo completo: a página veio menor que o limite pedido.
+    const hasMore = page.length >= limit
 
     if (offset === 0 || !hasMore) {
       server.set('last_sync_at', new Date().toISOString())
@@ -256,7 +236,7 @@ routerAdd(
         'server.clients_imported',
         'xui_servers',
         server.id,
-        { total: all.length, created: created, updated: updated },
+        { processed: nextOffset, created: created, updated: updated },
       )
     }
 
@@ -264,16 +244,16 @@ routerAdd(
       success: errors.length === 0,
       message:
         'Lote processado: ' +
-        slice.length +
-        ' de ' +
-        all.length +
+        page.length +
+        ' linha(s) a partir do offset ' +
+        offset +
         (errors.length > 0 ? ' (' + errors.length + ' com erro)' : ''),
       data: {
-        total: all.length,
+        total: nextOffset + (hasMore ? 1 : 0) * limit,
         offset: offset,
         nextOffset: nextOffset,
         hasMore: hasMore,
-        processedThisBatch: slice.length,
+        processedThisBatch: page.length,
         created: created,
         updated: updated,
         errors: errors.slice(0, 10),
@@ -285,9 +265,9 @@ routerAdd(
 )
 
 // ---------- POST /backend/v1/xui/servers/{id}/import-resellers ----------
-// Importa usuários do painel (inbounds com remark de revenda) como revendedores.
-// Senha forte gerada no servidor; devolvida UMA vez na resposta (nunca gravada
-// em claro no banco nem em log).
+// Importa usuários do painel (get_users, role=admin) como revendedores —
+// mesma fonte do motor original. Senha forte gerada no servidor; devolvida
+// UMA vez na resposta (nunca gravada em claro no banco nem em log).
 
 routerAdd(
   'POST',
@@ -319,62 +299,24 @@ routerAdd(
       return e.json(200, { success: false, code: 'AWAITING_CREDENTIAL', message: cred.error })
     }
 
-    let cookie
-    try {
-      cookie = lib.xuiLogin(cred.url, cred.username, cred.password)
-    } catch (err) {
-      return e.json(200, { success: false, message: lib.loginErrorMessage(err) })
-    }
-
-    // 3X-UI não tem lista nativa de revendedores; usamos os inbounds cujo remark
-    // começa com "rev:" (convenção do WebStream para sub-revenda) ou o endpoint
-    // opcional /panel/api/sub/agents quando existir.
-    // Tudo inline: callbacks do JSVM rodam em pool separado e não podem
-    // referenciar declarações top-level do arquivo.
-    let found = []
-    try {
-      // Sonda do endpoint /panel/api/sub/agents (não lança; devolve []).
-      const agentsProbe = (function () {
-        try {
-          const res = $http.send({
-            url: cred.url.replace(/\/+$/, '') + '/panel/api/sub/agents',
-            method: 'GET',
-            headers: { Cookie: cookie },
-            timeout: 10,
-          })
-          if (res.statusCode < 200 || res.statusCode >= 300) return []
-          const parsed = JSON.parse(res.body)
-          const obj = parsed && parsed.obj ? parsed.obj : []
-          return Array.isArray(obj) ? obj : []
-        } catch (_) {
-          return []
-        }
-      })()
-      if (agentsProbe && agentsProbe.length > 0) {
-        found = agentsProbe.map((a) => ({ username: a.username || '', email: a.email || '' }))
-      }
-    } catch (_) {
-      found = []
-    }
-    if (found.length === 0) {
-      try {
-        const inbounds = lib.xuiListInbounds(cred.url, cookie)
-        inbounds.forEach((ib) => {
-          const remark = ib.remark || ''
-          if (remark.indexOf('rev:') === 0 && remark.length > 4) {
-            found.push({ username: remark.slice(4).trim(), email: '' })
-          }
-        })
-      } catch (_) {
-        found = []
-      }
-    }
+    // Catálogo real: get_users (staff) paginado — mesma fonte do motor original.
+    const users = lib.getUsers(cred.url, cred.apiKey, 0, 100)
+    const found = users
+      .filter((u) => {
+        const r = String(u.role || u.reseller || '').toLowerCase()
+        return r === 'admin' || r === 'reseller' || r === 'true'
+      })
+      .map((u) => ({
+        username: String(u.username || u.user || '').trim(),
+        email: String(u.email || '').trim(),
+      }))
+      .filter((u) => u.username)
 
     if (found.length === 0) {
       return e.json(200, {
         success: true,
         message:
-          'Nenhum revendedor identificável no painel (sem endpoint de agentes e sem inbounds "rev:"). Nada foi importado.',
+          'Nenhum revendedor identificável no painel (get_users sem usuários de revenda). Nada foi importado.',
         data: { created: 0, skipped: 0, passwords: {} },
       })
     }
@@ -440,7 +382,8 @@ routerAdd(
 )
 
 // ---------- POST /backend/v1/xui/servers/{id}/import-plans ----------
-// Um plano por inbound do painel (remark = nome). Real: dados vindos do painel.
+// Um plano por pacote do painel (get_packages — nome, duração e conexões
+// reais), mesma fonte do motor original.
 
 routerAdd(
   'POST',
@@ -472,26 +415,18 @@ routerAdd(
       return e.json(200, { success: false, code: 'AWAITING_CREDENTIAL', message: cred.error })
     }
 
-    let cookie
-    try {
-      cookie = lib.xuiLogin(cred.url, cred.username, cred.password)
-    } catch (err) {
-      return e.json(200, { success: false, message: lib.loginErrorMessage(err) })
-    }
-
-    let inbounds
-    try {
-      inbounds = lib.xuiListInbounds(cred.url, cookie)
-    } catch (errList) {
-      return e.json(200, { success: false, message: lib.loginErrorMessage(errList) })
-    }
+    const packages = lib.getPackages(cred.url, cred.apiKey, 0, 100)
 
     const plansCol = $app.findCollectionByNameOrId('plans')
     let created = 0
     let updated = 0
-    inbounds.forEach((ib, i) => {
-      const name = (ib.remark || '').trim()
+    packages.forEach((pkg, i) => {
+      const name = String(pkg.package_name || pkg.name || '').trim()
       if (!name) return
+      // XUI.ONE devolve duração em dias (is_sub_line/country/credits variam por
+      // versão); o campo efetivo de dias é duration/days.
+      const days = Number(pkg.duration || pkg.days || 0)
+      const conns = Number(pkg.connections || pkg.max_connections || 0)
       let plan = null
       try {
         plan = $app.findFirstRecordByFilter(
@@ -503,17 +438,25 @@ routerAdd(
       }
       if (plan) {
         if (!plan.getString('server_id')) plan.set('server_id', server.id)
+        if (days > 0) plan.set('duration_days', Math.round(days))
         $app.save(plan)
         updated++
       } else {
         const np = new Record(plansCol)
         np.set('tenant_id', e.auth.getString('tenant_id'))
         np.set('name', name)
-        np.set('description', 'Importado do painel XUI (inbound ' + (ib.port || '') + ')')
+        np.set(
+          'description',
+          'Importado do painel XUI.ONE (pacote ' +
+            (pkg.id || i) +
+            (conns ? ', ' + conns + ' conexões' : '') +
+            ')',
+        )
         np.set('server_id', server.id)
         np.set('kind', 'default')
         np.set('active', true)
         np.set('display_order', i)
+        if (days > 0) np.set('duration_days', Math.round(days))
         $app.save(np)
         created++
       }
@@ -543,7 +486,9 @@ routerAdd(
 )
 
 // ---------- POST /backend/v1/xui/servers/{id}/generate-trial ----------
-// Teste rápido REAL: cria client de teste (1h/3GB) no primeiro inbound do painel.
+// Teste rápido REAL: cria uma linha com o pacote de teste do painel
+// (get_package_trial → create_line), mesmo fluxo do motor original. Sem
+// pacote de teste configurado no painel, erro explícito (nada simulado).
 
 routerAdd(
   'POST',
@@ -575,54 +520,33 @@ routerAdd(
       return e.json(200, { success: false, code: 'AWAITING_CREDENTIAL', message: cred.error })
     }
 
-    let cookie
-    try {
-      cookie = lib.xuiLogin(cred.url, cred.username, cred.password)
-    } catch (err) {
-      return e.json(200, { success: false, message: lib.loginErrorMessage(err) })
-    }
-
-    let inbounds
-    try {
-      inbounds = lib.xuiListInbounds(cred.url, cookie)
-    } catch (errList) {
+    // Mesmo fluxo do motor original: primeiro o pacote de teste do painel.
+    const trial = lib.getPackageTrial(cred.url, cred.apiKey)
+    if (!trial || !trial.id) {
       return e.json(200, {
         success: false,
         message:
-          'Falha ao listar inbounds: ' + (errList && errList.message ? errList.message : 'erro'),
+          'Painel sem pacote de teste configurado (get_package_trial vazio). Nada foi criado.',
       })
     }
-    if (!inbounds.length) {
-      return e.json(200, { success: false, message: 'Painel sem inbounds configurados' })
+
+    const trialUser = 'teste_' + $security.randomString(8).toLowerCase()
+    const groups = lib.getGroups(cred.url, cred.apiKey, 0, 1)
+    if (!groups.length || !groups[0].id) {
+      return e.json(200, { success: false, message: 'Painel sem grupos configurados' })
+    }
+    const bouquet = lib.getBouquets(cred.url, cred.apiKey, String(groups[0].id), 0, 1)
+    if (!bouquet.length || !bouquet[0].id) {
+      return e.json(200, { success: false, message: 'Painel sem bouquets no grupo principal' })
     }
 
-    const inbound = inbounds[0]
-    const trialUser = 'teste_' + $security.randomString(8).toLowerCase()
-    let settings = {}
     try {
-      settings = JSON.parse(inbound.settings || '{}')
-    } catch (_) {
-      settings = {}
-    }
-    settings.clients = settings.clients || []
-    settings.clients.push({
-      id: $security.randomString(32).toLowerCase(),
-      email: trialUser,
-      limitIp: 1,
-      totalGB: 3221225472,
-      expiryTime: Date.now() + 3600000,
-      enable: true,
-      flow: '',
-      tgId: '',
-      subId: $security.randomString(16).toLowerCase(),
-    })
-    try {
-      $http.send({
-        url: cred.url + '/panel/api/inbounds/update/' + inbound.id,
-        method: 'POST',
-        headers: { Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: 'settings=' + encodeURIComponent(JSON.stringify(settings)),
-        timeout: 15,
+      lib.xuiApi(cred.url, cred.apiKey, 'create_line', {
+        username: trialUser,
+        password: $security.randomString(8).toLowerCase(),
+        package: trial.id,
+        bouquet: String(bouquet[0].id),
+        exp_date: Math.floor(Date.now() / 1000) + 3600,
       })
     } catch (errAdd) {
       return e.json(200, {
@@ -644,7 +568,7 @@ routerAdd(
       nc.set('status', 'trial')
       nc.set('is_trial', true)
       nc.set('expires_at', new Date(Date.now() + 3600000).toISOString())
-      nc.set('notes', 'Teste rápido gerado automaticamente (1h / 3GB)')
+      nc.set('notes', 'Teste rápido gerado automaticamente via pacote de teste do painel (1h)')
       $app.save(nc)
     } catch (_) {}
 
@@ -657,27 +581,23 @@ routerAdd(
       server.id,
       {
         trialUser: trialUser,
+        trialPackageId: trial.id,
       },
     )
 
     return e.json(200, {
       success: true,
-      message:
-        'Teste rápido gerado: usuário ' +
-        trialUser +
-        ' (1h / 3GB) no inbound "' +
-        (inbound.remark || '') +
-        '"',
-      data: { trialUser: trialUser, inboundRemark: inbound.remark || '' },
+      message: 'Teste rápido gerado: linha ' + trialUser + ' (pacote de teste do painel, 1h)',
+      data: { trialUser: trialUser, trialPackageId: trial.id },
     })
   },
   $apis.requireAuth(),
 )
 
 // ---------- POST /backend/v1/xui/servers/{id}/renew-remote ----------
-// Renovação REAL no painel (estende expiryTime do client remoto). Débito de
-// créditos continua no hook existente /backend/v1/renewals/apply (dono da lógica;
-// este endpoint não duplica débito — só aplica a renovação no painel XUI).
+// Renovação REAL no painel XUI.ONE (get_line → edit_line estendendo exp_date
+// em segundos). Débito de créditos continua no hook existente
+// /backend/v1/renewals/apply (dono da lógica; este endpoint não duplica débito).
 
 routerAdd(
   'POST',
@@ -725,67 +645,36 @@ routerAdd(
       return e.json(200, { success: false, code: 'AWAITING_CREDENTIAL', message: cred.error })
     }
 
-    let cookie
+    // Mesmo fluxo do motor original: lê a linha, estende exp_date, grava.
+    let line = null
     try {
-      cookie = lib.xuiLogin(cred.url, cred.username, cred.password)
-    } catch (err) {
-      return e.json(200, { success: false, message: lib.loginErrorMessage(err) })
-    }
-
-    let inbounds
-    try {
-      inbounds = lib.xuiListInbounds(cred.url, cookie)
-    } catch (errList) {
+      const payload = lib.xuiApi(cred.url, cred.apiKey, 'get_line', { id: remoteId })
+      const d = payload && payload.data !== undefined ? payload.data : payload
+      line = d && typeof d === 'object' && !Array.isArray(d) ? d : null
+    } catch (errGet) {
       return e.json(200, {
         success: false,
         message:
-          'Falha ao listar inbounds: ' + (errList && errList.message ? errList.message : 'erro'),
+          'Falha ao ler a linha no painel: ' + (errGet && errGet.message ? errGet.message : 'erro'),
       })
     }
-
-    let renewed = false
-    let inboundTouched = ''
-    for (let i = 0; i < inbounds.length && !renewed; i++) {
-      const ib = inbounds[i] || {}
-      if (!ib.id) continue
-      let settings = {}
-      try {
-        settings = JSON.parse(ib.settings || '{}')
-      } catch (_) {
-        settings = {}
-      }
-      const clients = settings.clients || []
-      for (let j = 0; j < clients.length; j++) {
-        const c = clients[j] || {}
-        if (String(c.id) !== remoteId && c.email !== remoteId) continue
-        const base = c.expiryTime && c.expiryTime > Date.now() ? c.expiryTime : Date.now()
-        c.expiryTime = base + days * 86400000
-        try {
-          $http.send({
-            url: cred.url + '/panel/api/inbounds/update/' + ib.id,
-            method: 'POST',
-            headers: { Cookie: cookie, 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: 'settings=' + encodeURIComponent(JSON.stringify(settings)),
-            timeout: 15,
-          })
-          renewed = true
-          inboundTouched = ib.remark || ''
-        } catch (errUpd) {
-          return e.json(200, {
-            success: false,
-            message:
-              'Falha ao atualizar cliente no painel: ' +
-              (errUpd && errUpd.message ? errUpd.message : 'erro'),
-          })
-        }
-        break
-      }
+    if (!line || !line.id) {
+      return e.json(200, { success: false, message: 'Cliente remoto não encontrado no painel' })
     }
 
-    if (!renewed) {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const current = Number(line.exp_date || 0)
+    const base = current > nowSec ? current : nowSec
+    const newExp = base + days * 86400
+
+    try {
+      lib.xuiApi(cred.url, cred.apiKey, 'edit_line', { id: line.id, exp_date: newExp })
+    } catch (errUpd) {
       return e.json(200, {
         success: false,
-        message: 'Cliente remoto não encontrado nos inbounds do painel',
+        message:
+          'Falha ao atualizar cliente no painel: ' +
+          (errUpd && errUpd.message ? errUpd.message : 'erro'),
       })
     }
 
@@ -799,15 +688,14 @@ routerAdd(
       {
         remoteId: remoteId,
         days: days,
-        inbound: inboundTouched,
+        newExpDate: newExp,
       },
     )
 
     return e.json(200, {
       success: true,
-      message:
-        'Renovação aplicada no painel (' + days + ' dia(s) no inbound "' + inboundTouched + '")',
-      data: { days: days, inboundRemark: inboundTouched },
+      message: 'Renovação aplicada no painel (' + days + ' dia(s), exp_date ' + newExp + ')',
+      data: { days: days, exp_date: newExp },
     })
   },
   $apis.requireAuth(),

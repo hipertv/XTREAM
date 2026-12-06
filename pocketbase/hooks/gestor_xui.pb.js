@@ -160,34 +160,28 @@ routerAdd(
       return e.json(400, { success: false, message: 'Servidor sem URL de API configurada' })
     }
 
-    // Teste de conexão REAL: login no endpoint /api/auth/login do XUI.
+    // Teste de conexão REAL na ADMIN API NATIVA do XUI.ONE — mesmos protocolo,
+    // endpoint (api.php) e validação de status do motor original
+    // (codigo-fonte/backend/xui-engine/xui_gateway_client.py do tuti).
     // Sem credencial não há simulação: erro explícito "aguardando credencial".
-    const apiKey = server.getString('api_key')
-    const masterUser = server.getString('master_username')
-    const masterPass = server.getString('master_password')
-    if (!apiKey && (!masterUser || !masterPass)) {
+    const lib = require(__hooks + '/xui_sync_lib.js')
+    const cred = lib.serverCredential(server)
+    if (cred.error) {
       server.set('status', 'unknown')
       server.set('last_check_at', new Date().toISOString())
       $app.save(server)
       return e.json(200, {
         success: false,
         code: 'AWAITING_CREDENTIAL',
-        message:
-          'Servidor cadastrado, mas aguardando credencial de API (api_key ou master_username/master_password). Nada foi testado.',
+        message: cred.error,
       })
     }
 
-    const loginPassword = apiKey || masterPass
     try {
-      const res = $http.send({
-        url: url.replace(/\/+$/, '') + '/api/auth/login',
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: masterUser, password: loginPassword }),
-        timeout: 10,
-      })
-      const online = res.statusCode >= 200 && res.statusCode < 300
-      server.set('status', online ? 'online' : 'offline')
+      // Sondagem idêntica ao motor original: catálogos reais por páginas de 100.
+      const groups = lib.getGroups(cred.url, cred.apiKey, 0, 100)
+      const packages = lib.getPackages(cred.url, cred.apiKey, 0, 100)
+      server.set('status', 'online')
       server.set('last_check_at', new Date().toISOString())
       $app.save(server)
 
@@ -197,15 +191,23 @@ routerAdd(
       audit.set('action', 'server.connection_test')
       audit.set('entity', 'xui_servers')
       audit.set('entity_id', server.id)
-      audit.set('details', { status: online ? 'online' : 'offline', httpStatus: res.statusCode })
+      audit.set('details', {
+        status: 'online',
+        protocol: 'xui-one-admin-api',
+        groups: groups.length,
+        packages: packages.length,
+      })
       $app.save(audit)
 
       return e.json(200, {
-        success: online,
-        status: online ? 'online' : 'offline',
-        message: online
-          ? 'Conexão verificada com sucesso'
-          : 'Servidor respondeu com status HTTP ' + res.statusCode,
+        success: true,
+        status: 'online',
+        message:
+          'Conexão verificada na Admin API do XUI.ONE: ' +
+          groups.length +
+          ' grupo(s), ' +
+          packages.length +
+          ' pacote(s)',
       })
     } catch (err) {
       server.set('status', 'offline')
@@ -214,7 +216,7 @@ routerAdd(
       return e.json(200, {
         success: false,
         status: 'offline',
-        message: 'Servidor inacessível: ' + (err && err.message ? err.message : 'erro de rede'),
+        message: lib.loginErrorMessage(err),
       })
     }
   },
