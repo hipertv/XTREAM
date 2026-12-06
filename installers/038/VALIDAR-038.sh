@@ -7,13 +7,16 @@
 # Correções da auditoria aplicadas nesta revisão:
 #   2. Caminhos REAIS (BASE=/opt/gestor-saas-multiagente, domain-v1/...).
 #   3. Fonte de verdade = manifesto; nenhuma busca por tentativa.
-#   5. Interface do worker = control.worker.call (sem protocolo manual).
+#  5. Interface do worker = control.worker.call (sem protocolo manual).
 #  11. Migrações reais: 1796220012 = campos na coleção xui_sync_runs;
 #      1796220013 = coleção xui_sync_import_mappings.
+#  12. Inventários pré/pós-mutação: existência, formato e coerência conferidos
+#      (presentes em $RELEASE; pós ⊇ pré em caminhos; novos/modificados ≥ 0 e
+#      consistentes com o marcador da instalação real).
 #  14. Todos os hashes obrigatórios; manifesto com PLACEHOLDER = falha.
 # =============================================================================
 set -euo pipefail
-
+ 
 BASE="/opt/gestor-saas-multiagente"
 ACTIVE="$BASE/domain-v1"
 CONTROL="$ACTIVE/saas-control"
@@ -93,8 +96,44 @@ if [[ -f "$PUB" ]]; then
 else
   fail "chave pública não encontrada em $CONTROL/operator.pem"
 fi
-[[ -f "$RELEASE/confianca-historica-preparada.json" ]] && ok "mapa histórico preparado presente" \
-  || ok "mapa histórico preparado não exigido nesta validação standalone"
+RELEASE_DIR="${RELEASE:-}"
+# 5b) Inventários pré/pós-mutação (item 12 — rollback cirúrgico)
+if [[ -z "$RELEASE_DIR" ]]; then
+  for m in "$BASE"/release-038-*/install-038-marcador-*.txt; do
+    [[ -f "$m" ]] || continue
+    RELEASE_DIR="${m%/install-038-marcador-*.txt}"
+    break
+  done
+fi
+if [[ -n "$RELEASE_DIR" && -d "$RELEASE_DIR" ]]; then
+  INV_PRE="$RELEASE_DIR/inventario-pre-038.txt"
+  INV_POS="$RELEASE_DIR/inventario-pos-038.txt"
+  if [[ -s "$INV_PRE" && -s "$INV_POS" ]]; then
+    ok "inventários pré/pós presentes: $INV_PRE / $INV_POS"
+    # Formato: 64 hex + dois espaços + caminho relativo à $ACTIVE.
+    if grep -qvE '^[0-9a-f]{64}  [^/][^ ]*$' "$INV_PRE" || grep -qvE '^[0-9a-f]{64}  [^/][^ ]*$' "$INV_POS"; then
+      fail "inventário com linha fora do formato '<64hex>  <caminho>'"
+    else
+      ok "inventários no formato esperado"
+    fi
+    # Coerência: todo caminho do pré existe no pós (a 0.3.8 não remove arquivos).
+    FALTAM=$(comm -23 <(awk '{print substr($0,67)}' "$INV_PRE" | sort -u) \
+                       <(awk '{print substr($0,67)}' "$INV_POS" | sort -u) | wc -l)
+    [[ "$FALTAM" -eq 0 ]] && ok "coerência pré/pós: nenhum caminho do pré sumiu no pós" \
+      || fail "coerência pré/pós: $FALTAM caminho(s) do pré AUSENTE(S) no pós (a 0.3.8 não deveria remover arquivos)"
+    # Novos = só no pós; modificados = nos dois, hash divergente.
+    NOVOS=$(comm -13 <(sort "$INV_PRE") <(sort "$INV_POS") | wc -l)
+    MODIF=$(awk '{ h=substr($0,1,64); p=substr($0,67) }
+      FNR==NR { ph[p]=h; next }
+      (p in ph) && ph[p]!=h { c++ }
+      END { print c+0 }' "$INV_PRE" "$INV_POS")
+    ok "inventários coerentes: $NOVOS arquivo(s) novo(s) e $MODIF modificado(s) pela 0.3.8"
+  else
+    fail "inventário pré/pós ausente ou vazio em $RELEASE_DIR (esperado após instalação real — item 12)"
+  fi
+else
+  ok "nenhum marcador de instalação real encontrado — validação de inventários não aplicável (dry-run?)"
+fi
 
 # 6) Site e APIs
 SITE_CODE=$(curl -s -o /dev/null -w '%{http_code}' "https://gestor.hiperapps.online" --max-time 15 || true)

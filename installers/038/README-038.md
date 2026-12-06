@@ -11,7 +11,7 @@ no layout, nos hooks do projeto Skip ou em produção foi alterado.
 | -------------------------- | --------------------------------------------------------------- |
 | `INSTALAR-038.sh`          | Instalador principal (dry-run com `--dry-run`)                  |
 | `ROLLBACK-038.sh`          | Rollback cirúrgico (marcador do instalador)                     |
-| `VALIDAR-038.sh`           | Validação pós-instalação                                        |
+| `VALIDAR-038.sh`           | Validação pós-instalação (confere também os inventários 12)     |
 | `GERAR-ZIP-038.py`         | Preenche o manifesto com hashes reais e gera o ZIP de auditoria |
 | `MANIFESTO-SHA256-038.txt` | Manifesto de hashes (placeholders até rodar o gerador)          |
 | `README-038.md`            | Este documento                                                  |
@@ -87,9 +87,18 @@ de verdade dos arquivos da atualização é o manifesto contido no pacote assina
       `xui_sync_import_mappings`.
       A validação confere `_migrations` + `_collections` no banco real; o
       rollback remove os arquivos das duas migrações e restaura o snapshot.
-12. **Rollback cirúrgico** — remove exclusivamente os arquivos NOVOS
-    (inventário pré/pós-mutação) e restaura os modificados a partir do backup;
-    extrair um tar sobre a árvore existente não é suficiente.
+12. **Rollback cirúrgico com inventários pré/pós-mutação** — o `INSTALAR-038.sh`
+    grava `inventario-pre-038.txt` em `$RELEASE` JUNTO com o marcador de
+    recuperação, ANTES de qualquer mutação e ANTES de parar qualquer socket
+    (item 7), com hash sha256 de cada arquivo regular da árvore ativa relevante
+    (hooks, migrações, xui-engine, xui-renewal-engine, saas-control; bancos e
+    locks excluídos — bancos voltam por snapshot SQLite). Após a cópia de todos
+    os arquivos novos, grava `inventario-pos-038.txt` no mesmo formato. O
+    `ROLLBACK-038.sh` consome os dois: remove EXCLUSIVAMENTE os caminhos que só
+    existem no pós (arquivos novos) e restaura os MODIFICADOS (caminho nos dois
+    com hash divergente) a partir do backup; extrair um tar sobre a árvore
+    existente não é suficiente. O `VALIDAR-038.sh` confere existência, formato
+    e coerência dos dois inventários quando a instalação real foi executada.
 13. **Timeout do worker = resultado INDETERMINADO** — o instalador confere o
     estado real (versão no catálogo, resultados residuais na fila, journal da
     unidade de controle) antes de decidir rollback ou reenvio; nunca age no

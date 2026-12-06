@@ -34,6 +34,12 @@
 #      xui_sync_runs_progress); 1796220013 cria a coleção
 #      xui_sync_import_mappings. A validação confere os campos/coleção reais
 #      (via _collections e _migrations do PocketBase) — nada mais, nada menos.
+#  12. Rollback CIRÚRGICO: o INSTALAR grava inventario-pre-038.txt (árvore
+#      ativa com hashes sha256, ANTES de qualquer mutação e ANTES de parar
+#      sockets) e inventario-pos-038.txt (mesma árvore, APÓS instalar os
+#      arquivos novos). O ROLLBACK consome os dois: remove exclusivamente
+#      arquivos que NÃO existiam no pré e restaura os MODIFICADOS a partir
+#      do backup (tar pré-mutação / snapshot SQLite).
 #  13. Timeout do worker = resultado INDETERMINADO: confere estado real
 #      (versão ativa, catálogo, resultado residual na fila, logs) antes de
 #      decidir rollback ou reenvio — nunca age no escuro.
@@ -78,6 +84,43 @@ MIGRATIONS=(1796220012_xui_sync_runs_progress.js 1796220013_xui_sync_import_mapp
 DRY_RUN=false
 if [[ "${1:-}" == "--dry-run" ]]; then DRY_RUN=true; fi
 MUTATED=false   # torna-se true após a primeira mutação — a partir daí, falha = rollback
+
+# Inventários pré/pós-mutação (item 12 — rollback cirúrgico). Formato de cada
+# linha: "<sha256>  <caminho-relativo-a-$ACTIVE>". O ROLLBACK usa a coluna de
+# caminho para diferenciar pré vs pós: caminho só no pós = arquivo NOVO
+# (remover); caminho nos dois com hash divergente = arquivo MODIFICADO
+# (restaurar do backup).
+INV_PRE="$RELEASE/inventario-pre-038.txt"
+INV_POS="$RELEASE/inventario-pos-038.txt"
+
+# Inventário da árvore ativa RELEVANTE à 0.3.8: hooks, migrações, motores e a
+# árvore de controle (saas-control, que contém o catálogo e o operator.pem).
+# Só arquivos regulares, relativos a $ACTIVE, com sha256. Bancos ativos
+# (data.db, catalog.sqlite e WAL/SHM) NÃO são hasheados (o conteúdo muda a
+# cada ciclo do serviço e é restaurado via snapshot SQLite, não por hash).
+gen_inventario() {
+  local out="$1"
+  : > "$out"
+  local dirs=(
+    "$REAL_HOOKS"
+    "$REAL_MIGRATIONS"
+    "$REAL_XUI_ENGINE"
+    "$REAL_XUI_RENEWAL"
+    "$CONTROL"
+  )
+  local d f rel
+  for d in "${dirs[@]}"; do
+    [[ -d "$d" ]] || continue
+    while IFS= read -r -d '' f; do
+      rel="${f#"$ACTIVE"/}"
+      case "$rel" in
+        *.db|*.db-wal|*.db-shm) continue ;;   # bancos: restauração via snapshot
+        *.lock) continue ;;                   # locks transitórios
+      esac
+      printf '%s  %s\n' "$(sha256sum "$f" | awk '{print $1}')" "$rel" >> "$out"
+    done < <(find "$d" -type f -print0 2>/dev/null | sort -z)
+  done
+}
 
 # --- Log com timestamp, sem expor credenciais -------------------------------
 mkdir -p "$RELEASE"
@@ -278,6 +321,18 @@ STAMP=$STAMP
 PUB_DEST=$CONTROL/operator.pem
 MKEOF
 logr "Estado de recuperação gravado ANTES de qualquer mutação: $MARKER"
+
+# Inventário PRÉ-mutação (item 12): gravado JUNTO com o marcador, ANTES de
+# parar qualquer socket e ANTES de qualquer mutação. É a base do rollback
+# cirúrgico (o que não existia aqui é arquivo NOVO da 0.3.8).
+if [[ "$DRY_RUN" == true ]]; then
+  log "[dry-run] geraria $INV_PRE (árvore ativa com hashes sha256) antes de parar sockets"
+else
+  gen_inventario "$INV_PRE"
+  [[ -s "$INV_PRE" ]] || die "Inventário pré-mutação ($INV_PRE) saiu vazio — abortando (item 12)."
+  logr "Inventário PRÉ gravado ANTES de qualquer mutação/parada de socket: $INV_PRE ($(wc -l < "$INV_PRE") linha(s))"
+  log "OK: inventário pré-mutação gravado (item 12)."
+fi
 
 if [[ "$DRY_RUN" == true ]]; then
   log "[dry-run] pararia os sockets ${SOCKETS[*]} e criaria $PAUSE_DIR para bloquear novas operações"
@@ -515,6 +570,24 @@ else
     "SELECT count(*) FROM _collections WHERE name='xui_sync_import_mappings'" 2>/dev/null || echo 0)
   [[ "$COLL_OK" -eq 1 ]] || die "Coleção xui_sync_import_mappings não encontrada no banco real — migração 1796220013 não aplicada como esperado. Abortando."
   log "OK: migrações 1796220012 (campos em xui_sync_runs) e 1796220013 (coleção xui_sync_import_mappings) confirmadas no banco real."
+fi
+
+# Inventário PÓS-mutação (item 12): gerado APÓS a cópia de TODOS os arquivos
+# novos (motores + hooks + migrações). É o segundo insumo do rollback cirúrgico.
+if [[ "$DRY_RUN" == true ]]; then
+  log "[dry-run] geraria $INV_POS (árvore ativa com hashes sha256) após instalar os arquivos novos"
+else
+  gen_inventario "$INV_POS"
+  [[ -s "$INV_POS" ]] || die "Inventário pós-mutação ($INV_POS) saiu vazio — abortando (item 12)."
+  # NOVOS = caminhos só no pós (não existiam no pré). MODIFICADOS = caminhos nos
+  # dois com hash divergente. (linhas: 64 hex + 2 espaços + caminho)
+  NOVOS=$(comm -13 <(sort -u "$INV_PRE") <(sort -u "$INV_POS") | wc -l)
+  MODIF=$(awk '{ h=substr($0,1,64); p=substr($0,67) }
+    FNR==NR { ph[p]=h; next }
+    (p in ph) && ph[p]!=h { c++ }
+    END { print c+0 }' "$INV_PRE" "$INV_POS")
+  logr "Inventário PÓS gravado APÓS a cópia dos arquivos novos: $INV_POS ($(wc -l < "$INV_POS") linha(s); novos: $NOVOS, modificados: $MODIF)"
+  log "OK: inventário pós-mutação gravado (item 12) — $NOVOS arquivo(s) novo(s), $MODIF modificado(s)."
 fi
 
 # =============================================================================

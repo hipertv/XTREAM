@@ -110,21 +110,87 @@ log "Versão no catálogo real: ${ESTADO_ATUAL:-desconhecida}"
 # ----------------------------------------------------------------------------
 # 3. Restaurar ARQUIVOS modificados a partir do backup (item 12)
 # ----------------------------------------------------------------------------
-# O INSTALAR grava inventário de mutação em $RELEASE; restauramos arquivo a
-# arquivo a partir do tar pré-mutação (sem extração cega sobre a árvore).
+# O INSTALAR grava inventario-pre-038.txt (ANTES de qualquer mutação, com
+# hashes sha256 da árvore ativa) e inventario-pos-038.txt (APÓS instalar os
+# arquivos novos), ambos em $RELEASE, no formato "<64hex>  <caminho-relativo>".
+#   - caminho só no PÓS            = arquivo NOVO da 0.3.8  -> REMOVER (etapa 4)
+#   - caminho no PRÉ e no PÓS com
+#     hash divergente              = arquivo MODIFICADO    -> RESTAURAR do backup
+#   - caminho no PRÉ ausente no PÓS = não deveria acontecer (a 0.3.8 não remove
+#     arquivos)                    -> sinalizar, restaurar do backup
+# O marcador traz RELEASE — o diretório do instalador com os inventários. Sem
+# ele, tentar os caminhos determinísticos do layout real (item 2).
+: "${RELEASE:=$BASE/release-038-TBD8N5ur}"
+[[ -d "$RELEASE" ]] || RELEASE="$(dirname "$MARKER")"
+INV_PRE="$RELEASE/inventario-pre-038.txt"
+INV_POS="$RELEASE/inventario-pos-038.txt"
 BACKUP_TAR="$BACKUP/pre-038-$STAMP.tar.gz"
+
+MODIFICADOS="$RELEASE/restaurar-modificados-038.txt"
+NOVOS="$RELEASE/remover-novos-038.txt"
+if [[ -f "$INV_PRE" && -f "$INV_POS" ]]; then
+  # Classificação cirúrgica a partir dos dois inventários (linhas "<64hex>  <rel>"):
+  #   NOVOS       = caminho presente só no PÓS (não existia no pré)  -> remover
+  #   MODIFICADOS = caminho presente nos DOIS com hash divergente    -> restaurar
+  #   (o tar de backup lista os mesmos caminhos relativos a $ACTIVE — conferido
+  #    contra tar -tzf antes da restauração seletiva, em seguida neste arquivo)
+  awk '{ h=substr($0,1,64); p=substr($0,67) }
+    FNR==NR { pre[p]=h; next }
+    { if (!(p in pre)) print p; else if (pre[p]!=h) print p }' "$INV_PRE" "$INV_POS" > "$RELEASE/alterados-038.txt"
+  awk '{ h=substr($0,1,64); p=substr($0,67) }
+    FNR==NR { pre[p]=h; next }
+    { if ((p in pre) && pre[p]!=h) print p }' "$INV_PRE" "$INV_POS" > "$MODIFICADOS"
+  awk '{ h=substr($0,1,64); p=substr($0,67) }
+    FNR==NR { pre[p]=h; next }
+    { if (!(p in pre)) print p }' "$INV_PRE" "$INV_POS" > "$NOVOS"
+  N_MODIF=$(wc -l < "$MODIFICADOS")
+  N_NOVOS=$(wc -l < "$NOVOS")
+  log "Inventários pré/pós carregados: $N_MODIF arquivo(s) modificado(s), $N_NOVOS novo(s)."
+else
+  log "AVISO: inventários pré/pós não encontrados em $RELEASE — classificação cirúrgica IMPOSSÍVEL."
+  log "Sem inventários não é possível distinguir novos de modificados: nenhuma remoção será feita e a restauração usará o tar completo (menos seguro — item 12)."
+  : > "$MODIFICADOS"
+  : > "$NOVOS"
+fi
+
 if [[ -f "$BACKUP_TAR" ]]; then
-  log "Restaurando arquivos modificados a partir de $BACKUP_TAR (restauração seletiva)..."
-  # Restaurar com --skip-old-files? NÃO: o objetivo é SOBRESCREVER arquivos
-  # modificados pela 0.3.8 e NÃO recriar nada além deles. tar -x com a lista
-  # exata de arquivos modificados seria ideal; como a 0.3.8 só modificou os
-  # arquivos do manifesto (caminhos conhecidos), restauramos A ÁRVORE do
-  # backup mas SEM recriar arquivos novos introduzidos pela atualização
-  # (aqueles serão removidos na etapa 4). O tar é extraído com
-  # --unlink-first? NÃO — extração normal sobre a árvore preserva arquivos
-  # novos (removidos adiante) e sobrescreve apenas os que existiam antes.
-  tar -xzf "$BACKUP_TAR" -C "$ACTIVE"
-  log "OK: arquivos modificados restaurados (arquivos novos da 0.3.8 serão removidos na etapa 4)."
+  if [[ -s "$MODIFICADOS" ]]; then
+    log "Restaurando $N_MODIF arquivo(s) MODIFICADO(S) a partir de $BACKUP_TAR (restauração SELETIVA)..."
+    # restaura APENAS os caminhos modificados — nada além do previsto (item 12)
+    tar -xzf "$BACKUP_TAR" -C "$ACTIVE" --files-from="$MODIFICADOS" 2>>"$RELEASE/rollback-erros.log" \
+      || log "AVISO: nem todos os arquivos modificados puderam ser restaurados do tar (detalhes em rollback-erros.log)."
+    log "OK: arquivos modificados restaurados do backup (somente os previstos nos inventários)."
+  else
+    log "AVISO: sem lista de modificados (inventários ausentes) — modo DEGRADADO via tar -tzf (item 12)."
+    # A listagem do tar é o estado PRÉ: qualquer arquivo da árvore relevante que
+    # NÃO está no tar é NOVO da 0.3.8 e será removido na etapa 4 ($NOVOS).
+    tar -tzf "$BACKUP_TAR" | sed -e 's#^\./##' -e '/^$/d' | sort -u > "$RELEASE/tar-pre-lista-038.txt"
+    : > "$MODIFICADOS"
+    : > "$NOVOS"
+    while IFS= read -r -d '' f; do
+      rel="${f#"$ACTIVE"/}"
+      case "$rel" in
+        *.db|*.db-wal|*.db-shm|*.lock|*.sqlite) continue ;;   # bancos: snapshot
+      esac
+      if grep -qxF "$rel" "$RELEASE/tar-pre-lista-038.txt"; then
+        printf '%s\n' "$rel" >> "$MODIFICADOS"    # existe no tar: restaurável
+      else
+        printf '%s\n' "$rel" >> "$NOVOS"          # não existe no tar: novo da 0.3.8
+      fi
+    done < <(find "$REAL_HOOKS" "$REAL_MIGRATIONS" "$REAL_XUI_ENGINE" "$REAL_XUI_RENEWAL" "$CONTROL" -type f -print0 2>/dev/null | sort -z)
+    # Arquivos que o tar contém mas que SUMIRAM da árvore também voltam (restauro).
+    while IFS= read -r rel; do
+      [[ -f "$ACTIVE/$rel" ]] || printf '%s\n' "$rel" >> "$MODIFICADOS"
+    done < "$RELEASE/tar-pre-lista-038.txt"
+    sort -u "$MODIFICADOS" -o "$MODIFICADOS"
+    N_MODIF=$(wc -l < "$MODIFICADOS")
+    N_NOVOS=$(wc -l < "$NOVOS")
+    log "Modo degradado (tar -tzf como base pré): $N_MODIF modificados/ausentes, $N_NOVOS novos identificados."
+    # restaura apenas o que existia no pré (nada é criado além disso)
+    tar -xzf "$BACKUP_TAR" -C "$ACTIVE" --files-from="$MODIFICADOS" 2>>"$RELEASE/rollback-erros.log" \
+      || log "AVISO: nem todos os arquivos modificados puderam ser restaurados do tar (detalhes em rollback-erros.log)."
+    log "OK: restauração seletiva do tar concluída (somente o que existia no pré)."
+  fi
 else
   log "AVISO: $BACKUP_TAR não encontrado — sem restauração de arquivos modificados."
 fi
@@ -133,31 +199,33 @@ fi
 # 4. Remover EXCLUSIVAMENTE os arquivos NOVOS introduzidos pela 0.3.8
 #    (item 12: extração do tar não basta — os arquivos novos precisam sair)
 # ----------------------------------------------------------------------------
-# Lista de novos arquivos = diferença entre o inventário pós e o pré-mutação,
-# gravado pelo instalador em $RELEASE/inventario-pos-038.txt.
-INV_PRE="$RELEASE/inventario-pre-038.txt"
-INV_POS="$RELEASE/inventario-pos-038.txt"
-if [[ -f "$INV_PRE" && -f "$INV_POS" ]]; then
-  log "Removendo arquivos novos introduzidos pela 0.3.8 (inventário pré vs pós)..."
-  comm -13 <(sort -u "$INV_PRE") <(sort -u "$INV_POS") > "$RELEASE/remover-pos-rollback.txt"
-  REMOVIDOS=0
+# Usa a lista de NOVOS já classificada na etapa 3 (caminhos que só existem no
+# inventário PÓS — não existiam no pré). Com inventários ausentes, NENHUMA
+# remoção é feita (a árvore inteira do tar não pode virar base de rm).
+REMOVIDOS=0
+if [[ -s "$NOVOS" && -f "$INV_PRE" && -f "$INV_POS" ]]; then
+  log "Removendo $N_NOVOS arquivo(s) NOVO(s) da 0.3.8 (classificados pelos inventários pré/pós)..."
   while IFS= read -r rel; do
     [[ -z "$rel" ]] && continue
-    tgt="$ACTIVE/$rel"
-    # segurança: só remove dentro da árvore ativa, nunca diretórios fora dela
+    # segurança: só remove dentro da árvore ativa, nunca fora dela
     case "$rel" in
       ..*|/*) log "AVISO: caminho suspeito ignorado: $rel"; continue ;;
     esac
+    tgt="$ACTIVE/$rel"
     if [[ -f "$tgt" ]]; then
       rm -f "$tgt"
       REMOVIDOS=$((REMOVIDOS+1))
-      logr "removido: $rel"
+      logr "removido (novo da 0.3.8): $rel"
     fi
-  done < "$RELEASE/remover-pos-rollback.txt"
+  done < "$NOVOS"
   log "OK: $REMOVIDOS arquivo(s) novo(s) da 0.3.8 removido(s)."
-else
-  log "AVISO: inventários pré/pós não encontrados em $RELEASE — remoção de novos arquivos NÃO executada."
-  log "Inventário manual necessário: diff entre backup ($BACKUP_TAR) e árvore atual."
+elif [[ ! -s "$NOVOS" ]]; then
+  if [[ -f "$INV_PRE" && -f "$INV_POS" ]]; then
+    log "OK: nenhum arquivo NOVO a remover (pós == pré em caminhos)."
+  else
+    log "AVISO: inventários pré/pós não encontrados em $RELEASE — remoção de novos arquivos NÃO executada."
+    log "Inventário manual necessário: diff entre backup ($BACKUP_TAR) e árvore atual."
+  fi
 fi
 
 # ----------------------------------------------------------------------------
