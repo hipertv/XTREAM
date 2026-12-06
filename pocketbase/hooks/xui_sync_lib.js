@@ -116,11 +116,14 @@ function getUsers(base, apiKey, start, limit) {
   return payloadList(xuiApi(base, apiKey, 'get_users', { start: start, limit: limit }))
 }
 
-/** Valida credencial do servidor; devolve { error } ou { url, apiKey }. */
+/** Valida credencial do servidor; devolve { error } ou { url, apiKey }.
+ *  A credencial está cifrada no banco (0014) e é decifrada SOMENTE aqui,
+ *  na memória, no momento do uso — nunca retornada ao frontend. */
 function serverCredential(server) {
+  const credLib = require(__hooks + '/xui_credentials.js')
   const url = server.getString('api_url')
   if (!url) return { error: 'Servidor sem URL de API configurada' }
-  const apiKey = server.getString('api_key')
+  const apiKey = credLib.decryptCredential(server.getString('api_key'))
   if (!apiKey) {
     return {
       error:
